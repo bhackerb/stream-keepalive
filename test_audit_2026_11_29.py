@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 import catalog_providers as cp
+from unittest.mock import AsyncMock
 import test_regular_browser as fixtures
 import test_stream_recovery as recovery
 
@@ -89,3 +90,20 @@ class SinglePlanFetchTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class SameFeedTests(unittest.IsolatedAsyncioTestCase):
+    asyncSetUp = fixtures.RegularTests.asyncSetUp
+    asyncTearDown = fixtures.RegularTests.asyncTearDown
+
+    async def test_buffer_switch_prefers_a_different_upstream_feed(self):
+        current = 'https://taifood-blog.asia/embed/pl/2026-11-29/bha-new_540p'
+        same = 'https://ondemand.st/embed/?id=pl%2F2026-11-29%2Fbha-new_540p'
+        other = 'https://todaystreams.cc/play/115'
+        row = {'id': 'g', 'category': 'football', 'sources': [
+            {'url': current, 'provider': 'ppv'}, {'url': same, 'provider': 'ninetyminutes'}, {'url': other, 'provider': 'viprow'}]}
+        self.k.catalog.last = None
+        self.k.catalog.rank = lambda sources, sport: sources
+        self.k._source_alive = AsyncMock(return_value=True)
+        self.assertEqual(await self.k._recovery_sources(row, current, [], 'ppv'), other)
+        self.assertEqual(await self.k._recovery_sources(row, current, [other], 'ppv'), same)

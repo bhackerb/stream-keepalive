@@ -83,6 +83,11 @@ def validate_url(url):
         raise ValueError('Regular mode supports allowlisted HTTPS stream/player hosts only')
     return url
 
+UPSTREAM_ID=re.compile(r'(?:[?&]id=|/embed/)([a-z0-9-]+(?:%2F|/)\d{4}-\d{2}-\d{2}(?:%2F|/)[a-z0-9-]+?)(?:_\d{3,4}p)?(?:$|[?&#/])',re.I)
+def upstream_key(url):
+    """Shared upstream feed id behind provider embeds (league/date/teams), or None when the URL carries none."""
+    m=UPSTREAM_ID.search(str(url or ''))
+    return m.group(1).lower().replace('%2f','/')if m else None
 def allowlisted(url):
     try:validate_url(url);return True
     except ValueError:return False
@@ -1346,10 +1351,15 @@ class RegularBrowserKeeper:
             fresh=next((m for m in self.catalog.last['matches']if m['id']==row['id']),None)
             if fresh:sources=fresh['sources']
         sources=self.catalog.rank([s for s in sources if isinstance(s,dict)and s.get('url')and s.get('provider')],row.get('category')or row.get('sport',''))
-        for s in sources:
-            if not(isinstance(s,dict)and s.get('url')and s['url']!=current and s['url']not in tried and(exclude_provider is None or s.get('provider')!=exclude_provider)):continue
-            if await self._source_alive(s['url']):return s['url']
-            self.catalog.note_failure(s['url']);tried.append(s['url'])  # dead link: skip it without spending a recovery attempt
+        # A buffering switch wants a different feed, not the same feed through another provider's embed
+        # (ppv and 90minutes both embed e.g. "pl/2026-11-29/bha-new"); those are tried only as a last resort.
+        feed=upstream_key(current)if exclude_provider is not None else None
+        for same_feed_ok in ((False,True)if feed else (True,)):
+            for s in sources:
+                if not(isinstance(s,dict)and s.get('url')and s['url']!=current and s['url']not in tried and(exclude_provider is None or s.get('provider')!=exclude_provider)):continue
+                if not same_feed_ok and upstream_key(s['url'])==feed:continue
+                if await self._source_alive(s['url']):return s['url']
+                self.catalog.note_failure(s['url']);tried.append(s['url'])  # dead link: skip it without spending a recovery attempt
         return None
 
     async def _source_alive(self,url):
