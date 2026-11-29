@@ -711,9 +711,12 @@ def same_team(left, right, sport='hockey'):
     a = ['saint' if t == 'st' else t for t in a]
     b = ['saint' if t == 'st' else t for t in b]
     if sport in ('football', 'other'):
-        # "AFC Bournemouth" / "SC Freiburg" / "FC Barcelona": a leading club abbreviation is not part of the name.
-        a = a[1:] if len(a) > 1 and a[0] in CLUB_PREFIXES else a
-        b = b[1:] if len(b) > 1 and b[0] in CLUB_PREFIXES else b
+        # "AFC Bournemouth" == "Bournemouth": a leading club abbreviation is ignored, but only when the rest of
+        # the names are then identical (so "FC Tokyo" never matches "Tokyo Verdy", nor "FC United" a United).
+        sa = a[1:] if len(a) > 1 and a[0] in CLUB_PREFIXES else a
+        sb = b[1:] if len(b) > 1 and b[0] in CLUB_PREFIXES else b
+        if (sa != a or sb != b) and sa == sb and any(t not in GENERIC for t in sa):
+            return True
     if len(a) > len(b):
         a, b = b, a
     if not a or a != b[:len(a)]:

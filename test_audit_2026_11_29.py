@@ -127,3 +127,34 @@ class StaleWhileRevalidateTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(self.k.catalog.last, fresh)
         self.k.catalog.last_at = time.time() - 400
         self.assertIs(await self.k._catalog(max_age=45, stale_ok=300), fresh)
+
+
+class ReviewFollowupTests(unittest.IsolatedAsyncioTestCase):
+    asyncSetUp = fixtures.RegularTests.asyncSetUp
+    asyncTearDown = fixtures.RegularTests.asyncTearDown
+    plan = fixtures.RegularTests.plan
+
+    def test_prefix_strip_needs_identical_remainder(self):
+        self.assertFalse(cp.same_team('FC Tokyo', 'Tokyo Verdy', 'football'))
+        self.assertFalse(cp.same_team('FC United', 'United States', 'football'))
+        self.assertTrue(cp.same_team('AFC Bournemouth', 'Bournemouth', 'football'))
+
+    async def test_rewinding_player_with_advancing_frames_is_not_a_stall(self):
+        await recovery.RecoveryTests.setup_stream(self)
+        async def health(now, t, frames, stall):
+            with patch('regular_browser.time.time', return_value=now):
+                await self.k._event('firefox', {'event': 'health', 'stream_id': '0', 'frame_id': 0, 'health': {
+                    'state': 'PLAYING', 'current_time': t, 'width': 1280, 'height': 720, 'decoded_frames': frames, 'stall_seconds': stall}})
+        await health(1000, 9, 270, 0); await health(1003, 12, 360, 0)
+        self.k._count_buffering('0', 'PLAYING')
+        await health(1006, 1, 450, 3); await health(1009, 2, 540, 6)
+        self.assertEqual(self.k._buffer_watch['0']['episodes'], 0)
+
+    async def test_stale_catalog_is_only_for_browse_plans(self):
+        self.k.catalog.last, self.k.catalog.last_at = {'matches': []}, time.time() - 120
+        calls = []
+        async def fetch(client):
+            calls.append(1); self.k.catalog.last_at = time.time(); return self.k.catalog.last
+        self.k.catalog.fetch = fetch
+        await self.k._catalog(max_age=45, stale_ok=0)
+        self.assertEqual(len(calls), 1)

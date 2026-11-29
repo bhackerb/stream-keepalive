@@ -155,7 +155,7 @@ class RegularBrowserKeeper:
         self.ad_handler=SimpleNamespace(stats={'requests_blocked':0,'overlays_dismissed':0,'network_enabled':False,'network_verified':False,'extension_verified':False,'note':'Regular browser uses its own blockers. Installation and live blocking must be verified in that browser.'})
         self.state_path=Path(config.get('session',{}).get('state_file','regular-session.json'))
         self.catalog=Catalog(self.state_path.with_name('provider-health.json'),disabled=config.get('catalog',{}).get('disabled',[]))
-        self.session=None;self.plan=None;self.suppressed=set();self.errors=[];self._task=None;self._lock=asyncio.Lock();self._frames={};self._layout_ids=();self._client=None;self._reload_times={};self._browser_ready={};self._inventory_errors={};self._end_seen={};self._ownership_lost=set();self._slot_rows={};self._visible_ids=();self.manual_layout=None;self.saved_layout=None;self._manual_signature=();self._group_epochs={};self._releasing=set();self._recovery={};self._companion_info={};self._progress={};self._autoplay_tasks=set();self._last_seen={};self._buffer_watch={};self._last_refresh_pass=0
+        self.session=None;self.plan=None;self.suppressed=set();self.errors=[];self._task=None;self._lock=asyncio.Lock();self._frames={};self._layout_ids=();self._client=None;self._reload_times={};self._browser_ready={};self._inventory_errors={};self._end_seen={};self._ownership_lost=set();self._slot_rows={};self._visible_ids=();self.manual_layout=None;self.saved_layout=None;self._manual_signature=();self._group_epochs={};self._releasing=set();self._recovery={};self._companion_info={};self._progress={};self._autoplay_tasks=set();self._last_seen={};self._buffer_watch={};self._frame_progress={};self._last_refresh_pass=0
         self._placement_startup={};self._placement_retry_task=None;self._placement_generation=0
         self._unplaced=set()  # streams whose placement failed (slow embed load); retried by _maintain_tv_focus
         self._needs_fill=set()  # newly opened tabs whose player has not yet been told to fill its window
@@ -300,6 +300,8 @@ class RegularBrowserKeeper:
         if self._task:self._task.cancel();await asyncio.gather(self._task,return_exceptions=True)
         launch_task=getattr(self,'_launch_task',None)
         if launch_task:launch_task.cancel();await asyncio.gather(launch_task,return_exceptions=True)
+        catalog_task=getattr(self,'_catalog_task',None)
+        if catalog_task and not catalog_task.done():catalog_task.cancel();await asyncio.gather(catalog_task,return_exceptions=True)
         reliability_task=getattr(self,'_reliability_task',None)
         if reliability_task:reliability_task.cancel();await asyncio.gather(reliability_task,return_exceptions=True)
         self._save()
@@ -387,6 +389,8 @@ class RegularBrowserKeeper:
             if any(type(h.get(k,0))not in(int,float)or not math.isfinite(h.get(k,0))for k in('width','height','current_time','volume','stall_seconds')):return
             now=time.time();key=(sid,m.get('frame_id'));h=dict(h)
             previous=self._frames.get(key);progress=self._progress.get(key)
+            # Some live players rewind currentTime every few seconds; decoded frames still advance, so that is not a stall.
+            if previous and now-previous[0]<12 and type(h.get('decoded_frames'))in(int,float)and type(previous[1].get('decoded_frames'))in(int,float)and h['decoded_frames']>previous[1]['decoded_frames']:self._frame_progress[key]=now
             sampled=s.launch['previous']
             if previous and sampled and sampled[0]==key and now-previous[0]>=6:self._reset_launch_progress(s)
             if previous and now-previous[0]<12 and h.get('current_time',0)>previous[1].get('current_time',0):
@@ -414,7 +418,9 @@ class RegularBrowserKeeper:
             s.health_monitor.stats['duration']=round(duration,1)if type(duration)in(int,float)and math.isfinite(duration)and duration>0 else None
             s.health_monitor.stats.update(state=best.get('state','UNKNOWN'),resolution=f"{best.get('width',0)}x{best.get('height',0)}",current_time=str(round(best.get('current_time',0),2)),stall_duration=str(round(best.get('stall_seconds',0),1)))
             state=best.get('state')
-            if state=='PLAYING'and best.get('stall_seconds',0)>=STALL_EPISODE_SECONDS and best.get('paused')is not True and not best.get('ended'):state='STALL'
+            best_key=next((k for k,v in self._frames.items()if k[0]==sid and v[1] is best),None)
+            frames_moving=best_key is not None and now-self._frame_progress.get(best_key,0)<STALL_EPISODE_SECONDS
+            if state=='PLAYING'and best.get('stall_seconds',0)>=STALL_EPISODE_SECONDS and not frames_moving and best.get('paused')is not True and not best.get('ended'):state='STALL'
             self._count_buffering(sid,'LOADING' if state=='LOADING' and best.get('stall_seconds',0)>=3 else ('IDLE' if state=='LOADING' else state))
             # Playback aggregation can favor a small PLAYING ad. Audio controls
             # must describe the same fresh primary video that volume targets.
@@ -817,6 +823,8 @@ class RegularBrowserKeeper:
                 placements=[p for p in self.layout_status.get('placements',[])if p['stream_id']in self.active_streams]
                 record=self._recovery.setdefault(sid,dict(attempts=0,tried=[],created_at=time.time()))
                 record.update(pending_release=True,url=url,user_source=user_source,last_action=time.time(),message='Manual source switch requested');record.pop('since',None);record.pop('catalog',None)
+                # Ben's pick starts clean: a pending buffer switch must not replace it, and old stalls belong to the old feed.
+                record.pop('buffer_switch',None);self._buffer_watch[sid]=dict(episodes=0,switches=self._buffer_watch.get(sid,{}).get('switches',0),buffering=False,playing=False)
                 self._releasing.add(sid);self._save()
                 if await self.command_for(sid,'close')is not True:raise ValueError('Source close unconfirmed; no replacement opened')
                 audit=await self.command(stream.browser,'inventory')
@@ -1049,14 +1057,16 @@ class RegularBrowserKeeper:
         task=getattr(self,'_catalog_task',None)
         if task is None or task.done():
             task=self._catalog_task=asyncio.ensure_future(self.catalog.fetch(self._client))
-            task.add_done_callback(lambda t:t.cancelled()or t.exception())  # background sweeps must not warn when unawaited
+            def sweep_done(t):
+                if not t.cancelled()and t.exception():log.warning('Catalog sweep failed: %s',t.exception())
+            task.add_done_callback(sweep_done)
         # Stale-while-revalidate: a browse request gets the last catalog now while the sweep finishes behind it.
         if age is not None and age<=stale_ok:return self.catalog.last
         return await asyncio.shield(task)
-    async def discover(self,spec,until_ms=None):
+    async def discover(self,spec,until_ms=None,stale_ok=0):
         await self.refresh_displays()
         displays=self._displays();spec={**spec,'display':self._display_target(spec.get('display','dock'))}
-        matches=(await self._catalog(max_age=CATALOG_PLAN_MAX_AGE,stale_ok=CATALOG_STALE_OK))['matches']
+        matches=(await self._catalog(max_age=CATALOG_PLAN_MAX_AGE,stale_ok=stale_ok))['matches']
         now_ms=int(time.time()*1000);lead=spec.get('preload_minutes',10)*60000
         live_ids={m['id']for m in matches if m['live']}
         selected=[m for m in matches if m['category']in spec['sports']]
@@ -1085,7 +1095,8 @@ class RegularBrowserKeeper:
                 self._save()
             return {'success':True,'message':'Session tracking stopped; other owned streams preserved','errors':['Could not close '+sid for sid in failed]}
         if action not in ('start','plan'):raise ValueError('action must be plan, start, status, or stop')
-        spec=validate_spec(body);plan=await self.discover(spec)
+        # Browse previews may use a catalog up to 5 min old (refreshed behind them); starting a session waits for fresh sources.
+        spec=validate_spec(body);plan=await self.discover(spec,stale_ok=CATALOG_STALE_OK if action=='plan'else 0)
         if action=='plan':return {'success':True,'plan':plan}
         async with self._lock:
             if self.session:raise ValueError('A session is already active; stop it before changing sports')
@@ -1472,6 +1483,10 @@ class RegularBrowserKeeper:
                         log.info('No alternate source for %s (buffer_switch=%s tried=%d)',sid,buffer_switch,len(record['tried']))
                         # No alternate after a reload: release the slot so the allocator can fill it with another game.
                         if record['attempts']>=1 or buffer_switch:
+                            if buffer_switch:
+                                # Disarm: only fresh stalls re-arm a switch, so a recovered stream is not swapped later on old evidence.
+                                record.pop('buffer_switch',None);watch=self._buffer_watch.get(sid)
+                                if watch:watch.update(recent=[],long=0)
                             record.update(last_action=time.time(),message='No alternate source; stream left open');self._save();continue
                         record.update(last_action=time.time(),message='No alternate source available; waiting');continue
                     # Close and drain inventory before reopening the same canonical
@@ -1494,6 +1509,9 @@ class RegularBrowserKeeper:
                         # The new provider starts with a clean episode count; the switch is recorded in the watch log.
                         record.pop('buffer_switch',None);watch=self._buffer_watch[sid]=dict(episodes=0,switches=self._buffer_watch.get(sid,{}).get('switches',0)+1,buffering=False,provider=record.get('provider'))
                         self._buffer_log(sid,'switched',watch)
+                    else:
+                        # A failure switch also starts the new source without the old source's stall history.
+                        record.pop('buffer_switch',None);self._buffer_watch[sid]=dict(episodes=0,switches=self._buffer_watch.get(sid,{}).get('switches',0),buffering=False,playing=False)
                     self._manual_signature=();self._layout_ids=()
                     await self._reconcile(plan)
                 self._save();return
@@ -1640,6 +1658,7 @@ class RegularBrowserKeeper:
                 # Drop evidence only for departed streams; active stale frames still block recovery.
                 for key in [k for k in self._frames if k[0]not in self.active_streams]:del self._frames[key]
                 for key in [k for k in self._progress if k[0]not in self.active_streams]:del self._progress[key]
+                for key in [k for k in self._frame_progress if k[0]not in self.active_streams]:del self._frame_progress[key]
                 for sid,s in self.active_streams.items():
                     rows=[v for (i,_),v in self._frames.items() if i==sid]
                     if rows and time.time()-max(v[0] for v in rows)>15:s.health_monitor.stats['state']='STALE'
