@@ -55,6 +55,7 @@ SILENT_FAILURE_STATES=('NO_VIDEO','BUFFERING')
 STALL_EPISODE_SECONDS=6  # PLAYING with no progress this long is a visible stall; the companion only says LOADING after 15s
 SHORT_STALL_SWITCH_EPISODES=3  # this many stalls of any length inside the window also switches provider
 SHORT_STALL_WINDOW_S=600
+CATALOG_STALE_OK=300  # older than that, a plan request waits for the fresh sweep
 CATALOG_PLAN_MAX_AGE=45  # plan/browse requests reuse a catalog this fresh instead of re-polling every provider
 BUFFER_SWITCH_EPISODES=1  # switch provider after more than this many buffering episodes on one stream
 BUFFER_SWITCH_BUDGET=4  # provider switches per stream, separate from the failure-recovery attempts
@@ -1040,18 +1041,22 @@ class RegularBrowserKeeper:
             self.layout_status={'success':False,'message':str(e)};return self.layout_status
     def extra_status(self):
         return {'cast':self.cast.snapshot(),'resources':self.resources.snapshot,'stream_capacity':self.max_streams,'memory_guard':self.config.get('session',{}).get('memory_guard',True),'displays':self.display_probe.get('displays',{}),'connected_displays':list(self.display_probe.get('displays',{})),'display_probe':self.display_probe,'viewing':{'mode':self.viewing_mode},'keepalive':{**self.local_keepalive,**{k:v for k,v in self._local_care.items()if k in ('state','message','attempts','next_retry')}},'control_mode':'regular','buffering':{sid:dict(w)for sid,w in self._buffer_watch.items()if sid in self.active_streams},'audio_capabilities':self.audio_capabilities(),'browser_connections':{b:bool(b in self.connections and self._browser_ready.get(b))for b in ('firefox','chromium')},'session':{'active':bool(self.session),'group_id':(self.session or{}).get('group_id'),'group_epoch':(self.session or{}).get('group_epoch'),'ownership_lost':sorted(self._ownership_lost),'recovery':self._recovery,'plan':self.plan,'errors':self.errors,'suppressed':sorted(self.suppressed),'manual_layout':self.manual_layout,'saved_layout':self.saved_layout},'catalog':{'providers':self.catalog.provider_summary(),'fetched_at':(self.catalog.last or{}).get('fetched_at')}}
-    async def _catalog(self,max_age=0):
+    async def _catalog(self,max_age=0,stale_ok=0):
         # Every provider is polled together; one failing site only drops its sources.
-        if self.catalog.last and time.time()-self.catalog.last_at<=max_age:return self.catalog.last
+        age=time.time()-self.catalog.last_at if self.catalog.last else None
+        if age is not None and age<=max_age:return self.catalog.last
         # Single flight: concurrent callers (Gwaihir browse, session poll, source picker) share one provider sweep.
         task=getattr(self,'_catalog_task',None)
         if task is None or task.done():
             task=self._catalog_task=asyncio.ensure_future(self.catalog.fetch(self._client))
+            task.add_done_callback(lambda t:t.cancelled()or t.exception())  # background sweeps must not warn when unawaited
+        # Stale-while-revalidate: a browse request gets the last catalog now while the sweep finishes behind it.
+        if age is not None and age<=stale_ok:return self.catalog.last
         return await asyncio.shield(task)
     async def discover(self,spec,until_ms=None):
         await self.refresh_displays()
         displays=self._displays();spec={**spec,'display':self._display_target(spec.get('display','dock'))}
-        matches=(await self._catalog(max_age=CATALOG_PLAN_MAX_AGE))['matches']
+        matches=(await self._catalog(max_age=CATALOG_PLAN_MAX_AGE,stale_ok=CATALOG_STALE_OK))['matches']
         now_ms=int(time.time()*1000);lead=spec.get('preload_minutes',10)*60000
         live_ids={m['id']for m in matches if m['live']}
         selected=[m for m in matches if m['category']in spec['sports']]

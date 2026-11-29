@@ -107,3 +107,23 @@ class SameFeedTests(unittest.IsolatedAsyncioTestCase):
         self.k._source_alive = AsyncMock(return_value=True)
         self.assertEqual(await self.k._recovery_sources(row, current, [], 'ppv'), other)
         self.assertEqual(await self.k._recovery_sources(row, current, [other], 'ppv'), same)
+
+
+class StaleWhileRevalidateTests(unittest.IsolatedAsyncioTestCase):
+    asyncSetUp = fixtures.RegularTests.asyncSetUp
+    asyncTearDown = fixtures.RegularTests.asyncTearDown
+
+    async def test_stale_catalog_returns_now_and_refreshes_behind(self):
+        fresh = {'matches': [{'id': 'new'}]}
+        async def fetch(client):
+            await asyncio.sleep(0.05)
+            self.k.catalog.last, self.k.catalog.last_at = fresh, time.time()
+            return fresh
+        self.k.catalog.fetch = fetch
+        stale = {'matches': []}
+        self.k.catalog.last, self.k.catalog.last_at = stale, time.time() - 120
+        self.assertIs(await self.k._catalog(max_age=45, stale_ok=300), stale)
+        await asyncio.sleep(0.1)
+        self.assertIs(self.k.catalog.last, fresh)
+        self.k.catalog.last_at = time.time() - 400
+        self.assertIs(await self.k._catalog(max_age=45, stale_ok=300), fresh)
