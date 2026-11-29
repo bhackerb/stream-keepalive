@@ -158,3 +158,90 @@ class ReviewFollowupTests(unittest.IsolatedAsyncioTestCase):
         self.k.catalog.fetch = fetch
         await self.k._catalog(max_age=45, stale_ok=0)
         self.assertEqual(len(calls), 1)
+
+
+class LaunchFastFailTests(unittest.IsolatedAsyncioTestCase):
+    """A new source that never plays is replaced within seconds, not after the steady-state waits."""
+    asyncSetUp = fixtures.RegularTests.asyncSetUp
+    asyncTearDown = fixtures.RegularTests.asyncTearDown
+    plan = fixtures.RegularTests.plan
+
+    async def ready(self, opened=1000):
+        await recovery.RecoveryTests.setup_stream(self)
+        self.k.active_streams['0'].launch['opened_at'] = opened
+        self.k._last_refresh_pass = 10**12  # keep the 10-minute refresh pass out of these ticks
+        self.k._recovery_sources = AsyncMock(return_value='https://streamed.pk/watch/0/golf/2')
+        async def commands(browser, op, **args):
+            if op == 'inventory': return {'0': {}} if '0' in self.k.active_streams else {}
+            if op == 'close': await self.k._event('firefox', {'event': 'closed', 'stream_id': '0'})
+            return True
+        self.k.command = AsyncMock(side_effect=commands)
+
+    async def tick(self, now, health):
+        self.k._frames[('0', 0)] = (now, health)
+        with patch('regular_browser.time.time', return_value=now):
+            await self.k._recover_no_video(self.p)
+
+    def ops(self):
+        return [c.args[1] for c in self.k.command.await_args_list]
+
+    async def test_autoplay_giving_up_switches_source_without_reload(self):
+        await self.ready()
+        self.k.active_streams['0'].health_monitor.stats['autoplay'] = {'step': None, 'state': 'needs_click'}
+        await self.tick(1050, {'state': 'LOADING', 'width': 0})
+        self.assertEqual(self.ops(), ['inventory', 'close', 'inventory', 'open'])
+        record = self.k._recovery['0']
+        self.assertEqual((record['attempts'], record['launch_switches']), (0, 1))
+        self.assertEqual(self.k.active_streams['0'].url, 'https://streamed.pk/watch/0/golf/2')
+
+    async def test_error_page_switches_after_three_seconds(self):
+        await self.ready()
+        await self.tick(1002, {'state': 'NO_VIDEO', 'page_error': True})
+        self.assertEqual(self.ops(), [])
+        await self.tick(1003, {'state': 'NO_VIDEO', 'page_error': True})
+        self.assertIn('open', self.ops())
+
+    async def test_loading_source_gets_the_autoplay_window(self):
+        await self.ready()
+        await self.tick(1040, {'state': 'LOADING', 'width': 0})
+        self.assertEqual(self.ops(), [])
+        await self.tick(1075, {'state': 'LOADING', 'width': 0})
+        self.assertIn('open', self.ops())
+
+    async def test_source_that_played_is_left_to_normal_recovery(self):
+        await self.ready()
+        self.k._progress[('0', 0)] = 1010
+        self.k.active_streams['0'].health_monitor.stats['autoplay'] = {'step': None, 'state': 'needs_click'}
+        await self.tick(1080, {'state': 'LOADING', 'width': 0})
+        self.assertNotIn('open', self.ops())
+
+    async def test_recent_reload_goes_to_alternate_instead_of_stalling(self):
+        await self.ready()
+        self.k._reload_times['0'] = 1000
+        self.k._recovery['0'] = {'attempts': 0, 'tried': [], 'since': 900, 'last_action': 0}
+        with patch('regular_browser.LAUNCH_NO_VIDEO_S', 10**9):
+            await self.tick(1065, {'state': 'NO_VIDEO'})
+        self.assertIn('open', self.ops())
+
+    async def test_exhausted_list_waits_then_cycles(self):
+        await self.ready()
+        self.k._recovery_sources.return_value = None
+        self.k._recovery['0'] = {'attempts': 0, 'tried': ['a', 'b'], 'since': 900}
+        self.k.active_streams['0'].health_monitor.stats['autoplay'] = {'step': None, 'state': 'needs_click'}
+        await self.tick(1050, {'state': 'LOADING', 'width': 0})
+        record = self.k._recovery['0']
+        self.assertEqual(record['tried'], [self.k.active_streams['0'].url])
+        self.assertEqual(record['next_launch_at'], 1053)
+        await self.tick(1054, {'state': 'LOADING', 'width': 0})
+        self.assertEqual(record['next_launch_at'], 1054 + 45)
+
+    async def test_stale_ladder_does_not_act_on_replacement(self):
+        await self.ready()
+        stream = self.k.active_streams['0']
+        self.k._start_autoplay('0')
+        token = stream.launch['ladder']
+        stream.launch['ladder'] = object()
+        self.k._autoplay_step = AsyncMock()
+        with patch('regular_browser.AUTOPLAY_GRACE', 0):
+            await self.k._run_autoplay_ladder('0', token)
+        self.k._autoplay_step.assert_not_awaited()

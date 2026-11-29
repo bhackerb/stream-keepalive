@@ -49,6 +49,14 @@ AUTOPLAY_GRACE=8
 AUTOPLAY_STEP_TIMEOUT=10
 LAUNCH_CHECK_INTERVAL=15
 LAUNCH_RELIABLE_SECONDS=60
+# A new source that never plays is replaced quickly: checked every second until it shows video progress.
+LAUNCH_WATCH_INTERVAL=1
+LAUNCH_DEAD_PAGE_S=3  # an error page (403/404/5xx) has nothing to wait for
+LAUNCH_SILENT_S=20  # no player report at all from the page
+LAUNCH_NO_VIDEO_S=75  # hard cap; the autoplay ladder normally decides sooner (worst success ~48s)
+LAUNCH_RETRY_S=3  # pause between consecutive launch switches
+LAUNCH_CYCLE_WAIT_S=45  # every listed source tried without video: wait this long, then walk the list again
+LAUNCH_SWITCH_BUDGET=24  # then the stream falls back to steady-state recovery and its budget
 # A live stream that stops reporting for this long counts as failed, but only if it was not playing.
 SILENCE_FAILURE_SECONDS=30
 SILENT_FAILURE_STATES=('NO_VIDEO','BUFFERING')
@@ -213,7 +221,8 @@ class RegularBrowserKeeper:
 
     @staticmethod
     def _begin_launch(stream):
-        stream.launch={'previous':None,'last_check':None,'healthy_since':None}
+        stream.launch={'previous':None,'last_check':None,'healthy_since':None,'opened_at':time.time(),'ladder':None}
+        stream.health_monitor.stats.pop('autoplay',None)  # a reloaded or replaced page has not run its ladder yet
         stream.health_monitor.stats['launch']={'phase':'launch','checks':0,'healthy_seconds':0,'check_interval_seconds':LAUNCH_CHECK_INTERVAL,'required_seconds':LAUNCH_RELIABLE_SECONDS}
 
     def _reset_launch_progress(self,stream):
@@ -254,6 +263,39 @@ class RegularBrowserKeeper:
             try:self._launch_tick()
             except Exception:log.exception('Launch check failed; promotion deferred')
             deadline=max(deadline+LAUNCH_CHECK_INTERVAL,loop.time()+LAUNCH_CHECK_INTERVAL)
+
+    def _launch_failure(self,sid,now):
+        """Why a launching source that has never shown video progress should be replaced now, else None."""
+        stream=self.active_streams.get(sid)
+        if not stream or stream.health_monitor.stats['launch']['phase']!='launch':return None
+        if self._recovery.get(sid,{}).get('launch_switches',0)>=LAUNCH_SWITCH_BUDGET:return None
+        if not self.session or stream.session_id!=self.session['id'] or stream.parked:return None
+        if sid in self.suppressed|self._ownership_lost|self._releasing or sid not in self._visible_ids:return None
+        if not self._browser_ready.get(stream.browser):return None
+        if any(k[0]==sid for k in self._progress)or any(k[0]==sid for k in self._frame_progress):return None
+        age=now-stream.launch.get('opened_at',now)
+        rows=[v for (i,_),v in self._frames.items()if i==sid and now-v[0]<12]
+        # Visible video that is paused was paused by someone; leave it alone.
+        if any(v[1].get('paused')is True and v[1].get('width',0)>0 for v in rows):return None
+        if age>=LAUNCH_DEAD_PAGE_S and any(v[1].get('page_error')is True for v in rows):return 'error page'
+        if not rows and not any(k[0]==sid for k in self._frames)and age>=LAUNCH_SILENT_S:return 'no player report'
+        if (stream.health_monitor.stats.get('autoplay')or{}).get('state')=='needs_click':return 'autoplay found no playable video'
+        if age>=LAUNCH_NO_VIDEO_S:return 'no video after %ds'%LAUNCH_NO_VIDEO_S
+        return None
+
+    async def _launch_watch_loop(self):
+        # Every second: a launching source that has failed is replaced without the steady-state waits.
+        while True:
+            await asyncio.sleep(LAUNCH_WATCH_INTERVAL)
+            try:
+                if not self.session or not self.plan or self.local_keepalive.get('enabled')or self._lock.locked():continue
+                now=time.time()
+                live={r['id']for r in self.plan.get('live',[])}
+                due=[sid for sid in list(self.active_streams)if sid in live and self._launch_failure(sid,now)and now>=self._recovery.get(sid,{}).get('next_launch_at',0)]
+                if not due:continue
+                async with self._lock:await self._recover_no_video(self.plan,phase='launch')
+            except asyncio.CancelledError:raise
+            except Exception:log.exception('Launch watch failed; streams preserved')
     async def refresh_displays(self):
         self.display_probe=await probe_displays(self.config.get('layout',{}).get('displays',{}),self.config.get('layout',{}).get('backend'))
         self._display_checked=time.time()
@@ -287,6 +329,7 @@ class RegularBrowserKeeper:
         self._task=asyncio.create_task(self._loop())
         self._reliability_task=asyncio.create_task(self._reliability_loop())
         self._launch_task=asyncio.create_task(self._launch_loop())
+        self._launch_watch_task=asyncio.create_task(self._launch_watch_loop())
         await self.cast.start()
     def _cast_wanted(self,display):
         streams=self.active_streams
@@ -298,8 +341,9 @@ class RegularBrowserKeeper:
         await self.cast.shutdown()
         if self._placement_retry_task:self._placement_retry_task.cancel();await asyncio.gather(self._placement_retry_task,return_exceptions=True)
         if self._task:self._task.cancel();await asyncio.gather(self._task,return_exceptions=True)
-        launch_task=getattr(self,'_launch_task',None)
-        if launch_task:launch_task.cancel();await asyncio.gather(launch_task,return_exceptions=True)
+        for name in ('_launch_task','_launch_watch_task'):
+            launch_task=getattr(self,name,None)
+            if launch_task:launch_task.cancel();await asyncio.gather(launch_task,return_exceptions=True)
         catalog_task=getattr(self,'_catalog_task',None)
         if catalog_task and not catalog_task.done():catalog_task.cancel();await asyncio.gather(catalog_task,return_exceptions=True)
         reliability_task=getattr(self,'_reliability_task',None)
@@ -566,7 +610,7 @@ class RegularBrowserKeeper:
             await self.command_for(target,'reload');self._reload_times[target]=time.time()
             if target in self.active_streams:self._begin_launch(self.active_streams[target])
             for key in list(self._frames):
-                if key[0]==target:del self._frames[key];self._progress.pop(key,None)
+                if key[0]==target:del self._frames[key];self._progress.pop(key,None);self._frame_progress.pop(key,None)
             # A reloaded page starts from scratch, so the autoplay ladder runs again for it.
             self._start_autoplay(target)
         if skipped and len(skipped)==len(targets):return '❌ Reload budget: at most once per stream per 10 minutes'
@@ -643,7 +687,10 @@ class RegularBrowserKeeper:
         return AUTOPLAY_STEPS
 
     def _start_autoplay(self,sid):
-        task=asyncio.create_task(self._run_autoplay_ladder(sid))
+        # Only the newest ladder for the current page may act; a replaced source or reloaded page starts its own.
+        stream=self.active_streams.get(sid);token=object()
+        if stream is not None and isinstance(getattr(stream,'launch',None),dict):stream.launch['ladder']=token
+        task=asyncio.create_task(self._run_autoplay_ladder(sid,token))
         self._autoplay_tasks.add(task);task.add_done_callback(self._autoplay_tasks.discard)
 
     def _is_advancing(self,sid):
@@ -688,20 +735,23 @@ class RegularBrowserKeeper:
             with self.state_path.with_name('autoplay-outcomes.jsonl').open('a',encoding='utf-8')as handle:handle.write(json.dumps(record)+'\n')
         except OSError as exc:log.warning('Autoplay outcome not recorded: %s',exc)
 
-    async def _run_autoplay_ladder(self,sid):
+    async def _run_autoplay_ladder(self,sid,token=None):
         await asyncio.sleep(AUTOPLAY_GRACE)
         stream=self.active_streams.get(sid)
         if not stream:return
+        current=lambda:self.active_streams.get(sid)is stream and(token is None or stream.launch.get('ladder')is token)
+        if not current():return
         stats=stream.health_monitor.stats
         if self._is_advancing(sid):
             stats['autoplay']={'step':None,'state':'playing'};return
         for step in self._autoplay_steps():
-            if sid not in self.active_streams or sid in self._releasing:return
+            if not current() or sid in self._releasing:return
             stats['autoplay']={'step':step,'state':'trying'}
             started=time.time()
             try:await self._autoplay_step(sid,step)
             except Exception as exc:log.warning('Autoplay step %s failed for %s: %s',step,sid,exc,exc_info=True)
             outcome=await self._wait_for_advance(sid,started,AUTOPLAY_STEP_TIMEOUT)
+            if not current():return
             self._record_autoplay(stream,step,outcome)
             if outcome=='advanced':
                 stats['autoplay']={'step':step,'state':'playing'};return
@@ -1443,7 +1493,10 @@ class RegularBrowserKeeper:
             if not eligible(sid):continue
             now=time.time();record=self._recovery.get(sid)
             buffer_switch=bool(record and record.get('buffer_switch'))
-            if(not buffer_switch and not self._recoverable_failure(sid,now))or sid not in live:
+            # A launching source that never played is replaced at once: no reload, no steady-state wait, no budget.
+            launch_fail=None if buffer_switch else self._launch_failure(sid,now)
+            if launch_fail and now<(record or{}).get('next_launch_at',0):continue
+            if(not buffer_switch and not launch_fail and not self._recoverable_failure(sid,now))or sid not in live:
                 if record and record.get('message') and self.active_streams.get(sid) and self.active_streams[sid].health_monitor.stats.get('state')=='NO_VIDEO':
                     log.info('Recovery skipped for %s: live=%s recoverable=%s',sid,sid in live,self._recoverable_failure(sid,now))
                 if record:
@@ -1455,28 +1508,37 @@ class RegularBrowserKeeper:
             if buffer_switch:
                 if record.get('buffer_switches',0)>=BUFFER_SWITCH_BUDGET:
                     record['message']='Buffer switches exhausted; choose a source manually';continue
-            elif record['attempts']>=SOURCE_RECOVERY_BUDGET:
+            elif not launch_fail and record['attempts']>=SOURCE_RECOVERY_BUDGET:
                 # Recovery is spent: release the slot so the allocator can fill it with another game.
                 # Never close a tab the user is watching: keep it open and stop auto-recovering it.
                 record.update(message='Automatic recovery exhausted; stream left open, choose a source manually',last_action=time.time());self._save();continue
-            if(not buffer_switch and now-record['since']<self._failure_wait(sid,now))or now-record.get('last_action',0)<60:continue
+            if not launch_fail and((not buffer_switch and now-record['since']<self._failure_wait(sid,now))or now-record.get('last_action',0)<60):continue
             stream=self.active_streams[sid];stage='audit'
             try:
                 # Audit proves the exact owned tab still exists. Exceptions or
                 # inventory errors block any destructive command.
                 audit=await self.command(stream.browser,'inventory')
                 if not isinstance(audit,dict)or sid not in audit or self._inventory_errors.get(stream.browser):raise ValueError('Ownership audit failed')
-                if not buffer_switch and not self._recoverable_failure(sid,time.time()):continue
+                if launch_fail:launch_fail=self._launch_failure(sid,time.time())
+                if not buffer_switch and not launch_fail and not self._recoverable_failure(sid,time.time()):continue
                 # A dead-source page will not recover on reload; go straight to an alternate.
-                if not buffer_switch and record['attempts']==0 and not self._dead_source(sid,time.time()):
-                    if time.time()-self._reload_times.get(sid,0)<600:continue
+                # A page reloaded in the last 10 minutes also goes to an alternate instead of waiting out the reload budget.
+                if not buffer_switch and not launch_fail and record['attempts']==0 and not self._dead_source(sid,time.time())and time.time()-self._reload_times.get(sid,0)>=600:
                     record.update(attempts=1,last_action=time.time(),since=time.time(),message='One automatic refresh requested')
                     self._save();await self.force_reload(sid)
                 else:
                     current_provider=((self.catalog.source_context(stream.url)or(None,))[0]or record.get('provider')or self._buffer_watch.get(sid,{}).get('provider'))if buffer_switch else None
                     url=await asyncio.wait_for(self._recovery_sources(live[sid],stream.url,record['tried'],current_provider),20)
-                    if not buffer_switch and not self._recoverable_failure(sid,time.time()):continue
+                    if launch_fail:launch_fail=self._launch_failure(sid,time.time())
+                    if not buffer_switch and not launch_fail and not self._recoverable_failure(sid,time.time()):continue
+                    if not url and launch_fail and not(record.get('user_source')is True and not record.get('catalog')):
+                        # Every listed source was tried without video (often before kickoff): pause, then walk the list again.
+                        cycle=now-record.get('launch_cycle_at',0)>=LAUNCH_CYCLE_WAIT_S and len(record['tried'])>1
+                        if cycle:record.update(tried=[stream.url],launch_cycle_at=now)
+                        record.update(next_launch_at=time.time()+(LAUNCH_RETRY_S if cycle else LAUNCH_CYCLE_WAIT_S),message='No source has shown video yet; '+('retrying the source list'if cycle else 'retrying shortly'))
+                        log.info('Launch: no untried source for %s (%s); cycle=%s',sid,launch_fail,cycle);self._save();continue
                     if not url:
+                        if launch_fail:record['next_launch_at']=time.time()+LAUNCH_CYCLE_WAIT_S
                         if record.get('user_source')is True and not record.get('catalog'):
                             log.info('Recovery held for %s: supplied URL is never replaced automatically',sid)
                             record.update(last_action=time.time(),message='Supplied URL kept; automatic switching is off for it. Pick a listed source to re-enable');self._save();continue
@@ -1492,7 +1554,8 @@ class RegularBrowserKeeper:
                     # Close and drain inventory before reopening the same canonical
                     # match ID, using the already signed companion's finite commands.
                     chosen_provider=(self.catalog.source_context(url)or(None,))[0]
-                    record.update(attempts=record['attempts']+(0 if buffer_switch else 1),buffer_switches=record.get('buffer_switches',0)+(1 if buffer_switch else 0),last_action=time.time(),since=time.time(),pending_release=True,url=url,provider=chosen_provider or record.get('provider'),message='Switching provider after buffering' if buffer_switch else 'Trying alternate source')
+                    if launch_fail:log.info('Launch: replacing %s source after %s',sid,launch_fail)
+                    record.update(attempts=record['attempts']+(0 if buffer_switch or launch_fail else 1),buffer_switches=record.get('buffer_switches',0)+(1 if buffer_switch else 0),launch_switches=record.get('launch_switches',0)+(1 if launch_fail else 0),next_launch_at=time.time()+LAUNCH_RETRY_S,last_action=time.time(),since=time.time(),pending_release=True,url=url,provider=chosen_provider or record.get('provider'),message='Switching provider after buffering' if buffer_switch else ('No video ('+launch_fail+'); trying next source' if launch_fail else 'Trying alternate source'))
                     record['tried']=list(dict.fromkeys([*record['tried'],stream.url,url]))
                     self.catalog.note_failure(stream.url)
                     self._releasing.add(sid);self._save()
@@ -1503,7 +1566,7 @@ class RegularBrowserKeeper:
                     self.active_streams.pop(sid,None);self._releasing.discard(sid);record.update(pending_release=False,url=url,last_action=time.time(),since=time.time());self._save()
                     if sid in self.suppressed or sid in self._ownership_lost:continue
                     for key in list(self._frames):
-                        if key[0]==sid:del self._frames[key];self._progress.pop(key,None)
+                        if key[0]==sid:del self._frames[key];self._progress.pop(key,None);self._frame_progress.pop(key,None)
                     await self._open(sid,url,stream.team,stream.browser,stream.session_id)
                     if buffer_switch:
                         # The new provider starts with a clean episode count; the switch is recorded in the watch log.

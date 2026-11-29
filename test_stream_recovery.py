@@ -22,6 +22,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.k._frames[('0',0)]=(now,{'state':state})
         with patch('regular_browser.time.time',return_value=now):await self.k._recover_no_video(self.p)
 
+    @patch('regular_browser.LAUNCH_NO_VIDEO_S',10**9)  # steady-state budget, not the launch fast path
     async def test_wait_refresh_switch_order_budget_and_restart(self):
         await self.setup_stream();await self.tick(1000);await self.tick(1059)
         self.k.command.assert_not_awaited();await self.tick(1060)
@@ -58,6 +59,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         with patch('regular_browser.time.time',return_value=1016):await self.k._recover_no_video(self.p)
         self.assertIn('close',[c.args[1] for c in self.k.command.await_args_list])
 
+    @patch('regular_browser.LAUNCH_NO_VIDEO_S',10**9)  # steady-state budget, not the launch fast path
     async def test_additional_candidates_use_sixty_second_cooldown_and_survive_restart(self):
         await self.setup_stream()
         self.k._recovery['0']={'attempts':3,'tried':[], 'since':900,'last_action':1000}
