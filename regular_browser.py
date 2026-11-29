@@ -52,6 +52,10 @@ LAUNCH_RELIABLE_SECONDS=60
 # A live stream that stops reporting for this long counts as failed, but only if it was not playing.
 SILENCE_FAILURE_SECONDS=30
 SILENT_FAILURE_STATES=('NO_VIDEO','BUFFERING')
+STALL_EPISODE_SECONDS=6  # PLAYING with no progress this long is a visible stall; the companion only says LOADING after 15s
+SHORT_STALL_SWITCH_EPISODES=3  # this many stalls of any length inside the window also switches provider
+SHORT_STALL_WINDOW_S=600
+CATALOG_PLAN_MAX_AGE=45  # plan/browse requests reuse a catalog this fresh instead of re-polling every provider
 BUFFER_SWITCH_EPISODES=1  # switch provider after more than this many buffering episodes on one stream
 BUFFER_SWITCH_BUDGET=4  # provider switches per stream, separate from the failure-recovery attempts
 SOURCE_RECOVERY_BUDGET=8  # walk more candidates before asking for manual intervention
@@ -225,7 +229,10 @@ class RegularBrowserKeeper:
                 self._reset_launch_progress(stream);continue
             key,(_,health)=primary;previous=launch['previous']
             # Never bridge missed checks, a replaced frame, or a frozen video.
-            advancing=previous is not None and previous[0]==key and last is not None and now-last<=LAUNCH_CHECK_INTERVAL+5 and self._video_advanced(previous[1],health)
+            # Some players (rockylive) rewind currentTime every few seconds while playing live video, so also accept the
+            # per-report progress evidence (time and decoded frames advancing between 3s health reports).
+            progressed=self._progress.get(key);fresh_progress=progressed is not None and time.time()-progressed<STALL_EPISODE_SECONDS
+            advancing=previous is not None and previous[0]==key and last is not None and now-last<=LAUNCH_CHECK_INTERVAL+5 and(self._video_advanced(previous[1],health)or fresh_progress)
             if not advancing:launch['healthy_since']=now
             launch['previous']=(key,dict(health))
             status['healthy_seconds']=int(now-launch['healthy_since'])
@@ -344,9 +351,9 @@ class RegularBrowserKeeper:
                     saved=self._recovery.get(sid,{})
                     if not saved.get('pending_release')and(not saved.get('user_source')or saved.get('url')==r['url']):
                         saved=self._recovery.setdefault(sid,dict(attempts=0,tried=[],created_at=time.time()))
-                        manual=saved.get('user_source')is True and not saved.get('catalog')
                         saved.update(url=r['url'],user_source=True)
-                        if not manual and self.catalog.known_url(r['url']):saved['catalog']=True
+                        # Any URL a catalog provider lists stays eligible for automatic failover, pasted or picked.
+                        if self.catalog.known_url(r['url']):saved['catalog']=True
             for sid,s in list(self.active_streams.items()):
                 if s.browser==browser and sid not in records:
                     self.active_streams.pop(sid,None)
@@ -400,7 +407,9 @@ class RegularBrowserKeeper:
             duration=best.get('duration')
             s.health_monitor.stats['duration']=round(duration,1)if type(duration)in(int,float)and math.isfinite(duration)and duration>0 else None
             s.health_monitor.stats.update(state=best.get('state','UNKNOWN'),resolution=f"{best.get('width',0)}x{best.get('height',0)}",current_time=str(round(best.get('current_time',0),2)),stall_duration=str(round(best.get('stall_seconds',0),1)))
-            self._count_buffering(sid,'LOADING' if best.get('state')=='LOADING' and best.get('stall_seconds',0)>=3 else ('IDLE' if best.get('state')=='LOADING' else best.get('state')))
+            state=best.get('state')
+            if state=='PLAYING'and best.get('stall_seconds',0)>=STALL_EPISODE_SECONDS and best.get('paused')is not True and not best.get('ended'):state='STALL'
+            self._count_buffering(sid,'LOADING' if state=='LOADING' and best.get('stall_seconds',0)>=3 else ('IDLE' if state=='LOADING' else state))
             # Playback aggregation can favor a small PLAYING ad. Audio controls
             # must describe the same fresh primary video that volume targets.
             primary=self._primary_video(sid)
@@ -450,7 +459,8 @@ class RegularBrowserKeeper:
             user_source=selected.get('user_source')is True and selected.get('url')==url
             # Catalog providers rotate player hosts the signed allowlist cannot name, so their URLs
             # travel as companion user sources while staying eligible for automatic recovery.
-            catalog=(user_source and selected.get('catalog')is True)or(not user_source and self.catalog.known_url(url)and not allowlisted(url))
+            # A pasted URL that a catalog provider lists is still a catalog source: keep automatic failover on for it.
+            catalog=(user_source and(selected.get('catalog')is True or self.catalog.known_url(url)))or(not user_source and self.catalog.known_url(url)and not allowlisted(url))
             user_source=user_source or catalog
             if user_source:
                 validate_user_source_url(url)
@@ -1028,11 +1038,15 @@ class RegularBrowserKeeper:
     async def _catalog(self,max_age=0):
         # Every provider is polled together; one failing site only drops its sources.
         if self.catalog.last and time.time()-self.catalog.last_at<=max_age:return self.catalog.last
-        return await self.catalog.fetch(self._client)
+        # Single flight: concurrent callers (Gwaihir browse, session poll, source picker) share one provider sweep.
+        task=getattr(self,'_catalog_task',None)
+        if task is None or task.done():
+            task=self._catalog_task=asyncio.ensure_future(self.catalog.fetch(self._client))
+        return await asyncio.shield(task)
     async def discover(self,spec,until_ms=None):
         await self.refresh_displays()
         displays=self._displays();spec={**spec,'display':self._display_target(spec.get('display','dock'))}
-        matches=(await self._catalog())['matches']
+        matches=(await self._catalog(max_age=CATALOG_PLAN_MAX_AGE))['matches']
         now_ms=int(time.time()*1000);lead=spec.get('preload_minutes',10)*60000
         live_ids={m['id']for m in matches if m['live']}
         selected=[m for m in matches if m['category']in spec['sports']]
@@ -1254,15 +1268,25 @@ class RegularBrowserKeeper:
     def _count_buffering(self,sid,state):
         # One episode is one transition into a stall. BUFFERING always counts; LOADING counts only after the
         # stream has played since its last episode, so short stalls count without counting startup loading.
+        # STALL is PLAYING with no progress for STALL_EPISODE_SECONDS: short freezes the viewer sees, which the
+        # companion keeps calling PLAYING until 15s. Long stalls keep the original rule (switch on the second);
+        # short ones switch once SHORT_STALL_SWITCH_EPISODES land inside SHORT_STALL_WINDOW_S.
         watch=self._buffer_watch.setdefault(sid,dict(episodes=0,switches=0,buffering=False,playing=False))
         if state=='PLAYING':watch['playing']=True
-        buffering=state=='BUFFERING'or state=='LOADING'and watch.get('playing',False)
+        long_stall=state=='BUFFERING'or state=='LOADING'and(watch.get('playing',False)or watch['buffering'])
+        buffering=long_stall or state=='STALL'and(watch.get('playing',False)or watch['buffering'])
+        now=time.time()
         if buffering and not watch['buffering']:
-            watch['episodes']+=1;watch['playing']=False
-            record=self._recovery.setdefault(sid,dict(attempts=0,tried=[],created_at=time.time(),message='Waiting for video'))
-            if watch['episodes']>BUFFER_SWITCH_EPISODES and not record.get('buffer_switch'):
-                record.update(buffer_switch=True,message=f"{watch['episodes']} buffering episodes; switching provider")
+            watch['episodes']+=1;watch['playing']=False;watch['episode_long']=False
+            watch['recent']=[t for t in watch.get('recent',[])if now-t<SHORT_STALL_WINDOW_S][-SHORT_STALL_SWITCH_EPISODES:]+[now]
             self._buffer_log(sid,'buffering',watch)
+        if buffering and long_stall and not watch.get('episode_long'):
+            watch['episode_long']=True;watch['long']=watch.get('long',0)+1
+        if buffering:
+            record=self._recovery.setdefault(sid,dict(attempts=0,tried=[],created_at=now,message='Waiting for video'))
+            recent=[t for t in watch.get('recent',[])if now-t<SHORT_STALL_WINDOW_S]
+            if not record.get('buffer_switch')and(watch.get('long',0)>BUFFER_SWITCH_EPISODES or len(recent)>=SHORT_STALL_SWITCH_EPISODES):
+                record.update(buffer_switch=True,message=f"{watch['episodes']} buffering episodes; switching provider")
         watch['buffering']=buffering
 
     def _buffer_log(self,sid,event,watch):
@@ -1427,6 +1451,10 @@ class RegularBrowserKeeper:
                     url=await asyncio.wait_for(self._recovery_sources(live[sid],stream.url,record['tried'],current_provider),20)
                     if not buffer_switch and not self._recoverable_failure(sid,time.time()):continue
                     if not url:
+                        if record.get('user_source')is True and not record.get('catalog'):
+                            log.info('Recovery held for %s: supplied URL is never replaced automatically',sid)
+                            record.update(last_action=time.time(),message='Supplied URL kept; automatic switching is off for it. Pick a listed source to re-enable');self._save();continue
+                        log.info('No alternate source for %s (buffer_switch=%s tried=%d)',sid,buffer_switch,len(record['tried']))
                         # No alternate after a reload: release the slot so the allocator can fill it with another game.
                         if record['attempts']>=1 or buffer_switch:
                             record.update(last_action=time.time(),message='No alternate source; stream left open');self._save();continue

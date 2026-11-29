@@ -28,6 +28,8 @@ from playback_reliability import PlaybackReliability
 ET = ZoneInfo('America/New_York')
 USER_AGENT = 'Mozilla/5.0 (X11; Linux x86_64; rv:131.0) Gecko/20100101 Firefox/131.0'
 RECENT_FAILURE_S = 3 * 3600  # a source that failed is tried last for this long
+PROVIDER_TIMEOUT_S = 6  # one hung provider must not hold the whole merged catalog hostage (was the 12s session timeout)
+KNOWN_URL_TTL_S = 12 * 3600  # catalog URLs stay recognised for a whole game day, not just the last two polls
 HEALTH_WINDOW = 288  # polls kept per provider (~24h of 5-minute background polls)
 ALIAS_TTL_MS = 48 * 3600_000  # game ids must outlive a session so restarts never duplicate a window
 STALE_EVENT_MS = 8 * 3600_000  # 24/7 channels carry months-old start times; skip them
@@ -73,6 +75,9 @@ def words(text):
 SEPARATORS = re.compile(r'\s+(?:vs\.?|v\.?|@|at|-|–|—)\s+', re.I)
 GENERIC = {'fc', 'cf', 'sc', 'afc', 'ac', 'cd', 'the', 'club', 'de', 'city', 'united', 'real', 'sporting',
            'athletic', 'st', 'saint', 'new', 'state', 'university', 'of', 'and'}
+
+
+CLUB_PREFIXES = {'afc', 'fc', 'cf', 'sc', 'ac', 'as', 'ssc', 'rc', 'cd', 'sd', 'ud', 'vfl', 'vfb', 'tsg', 'rb', 'the'}
 
 
 def split_teams(title):
@@ -705,6 +710,10 @@ def same_team(left, right, sport='hockey'):
     a, b = words(left), words(right)
     a = ['saint' if t == 'st' else t for t in a]
     b = ['saint' if t == 'st' else t for t in b]
+    if sport in ('football', 'other'):
+        # "AFC Bournemouth" / "SC Freiburg" / "FC Barcelona": a leading club abbreviation is not part of the name.
+        a = a[1:] if len(a) > 1 and a[0] in CLUB_PREFIXES else a
+        b = b[1:] if len(b) > 1 and b[0] in CLUB_PREFIXES else b
     if len(a) > len(b):
         a, b = b, a
     if not a or a != b[:len(a)]:
@@ -807,6 +816,7 @@ class Catalog:
         self.last_at = 0
         self.urls = set()
         self._previous_urls = set()
+        self._seen_urls = {}  # url -> last time any poll listed it
 
     async def _expand_details(self, client, provider, events, limit=40):
         """Replace a listing's link with the game's own source options. A failed page keeps the listing link."""
@@ -818,7 +828,7 @@ class Catalog:
                 return event
             async with sem:
                 try:
-                    async with client.get(url, headers={'User-Agent': USER_AGENT, 'Accept': 'text/html'}) as res:
+                    async with client.get(url, headers={'User-Agent': USER_AGENT, 'Accept': 'text/html'}, timeout=aiohttp.ClientTimeout(total=PROVIDER_TIMEOUT_S)) as res:
                         res.raise_for_status()
                         if 'html' not in (res.content_type or ''):
                             return event
@@ -843,7 +853,7 @@ class Catalog:
             try:
                 kind = 'json' if provider.kind == 'json64' else provider.kind
                 headers = {'User-Agent': USER_AGENT, 'Accept': 'application/json' if kind == 'json' else 'text/html', **dict(provider.headers)}
-                async with client.get(url, headers=headers) as res:
+                async with client.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=PROVIDER_TIMEOUT_S)) as res:
                     res.raise_for_status()
                     if kind not in (res.content_type or ''):
                         raise ValueError('returned ' + (res.content_type or 'no content type'))
@@ -894,11 +904,19 @@ class Catalog:
         for match in matches:
             match['sources'] = self.rank(match['sources'], match['category'])
         self._previous_urls, self.urls = self.urls, {s['url'] for m in matches for s in m['sources']}
+        seen_at = time.time()
+        self._seen_urls = {u: at for u, at in self._seen_urls.items() if seen_at - at <= KNOWN_URL_TTL_S}
+        self._seen_urls.update((u, seen_at) for u in self.urls)
         self.last, self.last_at = {'matches': matches, 'providers': self.health.summary(self.providers), 'fetched_at': now_ms}, time.time()
         return self.last
 
     def known_url(self, url):
-        return url in self.urls or url in self._previous_urls
+        # Gwaihir plan requests refresh the catalog often; a URL a provider listed earlier today is still a
+        # catalog source (eligible for automatic recovery), even if the last two polls rotated it out.
+        if url in self.urls or url in self._previous_urls:
+            return True
+        at = getattr(self, '_seen_urls', {}).get(url)
+        return at is not None and time.time() - at <= KNOWN_URL_TTL_S
 
     def note_failure(self, url):
         """Remember a source that just failed so the next pick (any game) tries it last for a while."""
