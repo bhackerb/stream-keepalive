@@ -282,3 +282,14 @@ test('Chromium uses document targeting and private session proof without Firefox
  assert.deepEqual(calls.map(c=>Array.from(c.documentIds)),[['chrome-top'],['chrome-player']]);
  assert.ok((await h.command('inventory')).result.game);await h.command('close',{stream_id:'game'});assert.deepEqual(h.removed,[10]);assert.equal(h.tabs.get(1).title,'Personal');
 });
+test('startup chooses one play frame before any source chooser',async()=>{
+ const h=await harness();await h.command('open',{stream_id:'game',url:'https://streamed.pk/watch/game'});
+ h.api.webNavigation.getAllFrames=async()=>[{frameId:0,url:'https://streamed.pk/watch/game'},{frameId:2,url:'https://embed.st/embed/game'}];
+ const clicks=[];
+ h.api.tabs.sendMessage=async(id,m,opt)=>{
+  if(m.op==='inspect_start')return {kind:opt.frameId?'play':'source'};
+  clicks.push([m.op,opt.frameId,m.kind]);return {clicked:true};
+ };
+ await h.command('play_control',{stream_id:'game'});
+ assert.deepEqual(clicks,[['play_control',2,'play']]);
+});

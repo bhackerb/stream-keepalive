@@ -23,6 +23,34 @@ function skUpdatePointer(reply,v){
   const style=document.createElement('style');style.id='streamkeeper-cursor-style';
   style.textContent='html,body,body *{cursor:none!important}';parent.append(style);
 }
+// Only visible player controls. Never follow a navigation, submit a form,
+// or change an established source. A source chooser must identify its player.
+function skStartControl(allowSource){
+  if(!skOwned||skParked||skEscaped||skEverProgress)return null;
+  const video=skPrimary();
+  if(video && !video.paused && video.readyState>=2)return null;
+  const visible=e=>{
+    if(e.closest('form,[hidden],[inert],[aria-hidden="true"],[aria-disabled="true"],:disabled,[download],[target]'))return false;
+    const link=e.closest('a[href]');
+    if(link && !link.getAttribute('href').startsWith('#'))return false;
+    const r=e.getBoundingClientRect(),style=getComputedStyle(e);
+    return r.width>0&&r.height>0&&style.visibility==='visible'&&Number(style.opacity)>0&&
+      e.contains(document.elementFromPoint(r.left+r.width/2,r.top+r.height/2));
+  };
+  for(const e of document.querySelectorAll(SK_PLAY_CONTROLS))if(visible(e))return {e,kind:'play'};
+  const label=e=>(e.getAttribute('aria-label')||e.textContent||e.title||'').trim();
+  for(const e of document.querySelectorAll('button,[role="button"],a[href^="#"]')){
+    if(/^(?:play(?: video| stream| live)?|click to play)$/i.test(label(e))&&visible(e))return {e,kind:'play'};
+  }
+  if(!allowSource||video)return null;
+  for(const group of document.querySelectorAll('.stream-selector,.server-selector,[data-stream-selector]')){
+    if(group.querySelector('.active,[aria-selected="true"],[aria-pressed="true"],[aria-current="true"]'))continue;
+    for(const e of group.querySelectorAll('button,[role="tab"],[role="button"],a[href^="#"]')){
+      if(/^(?:stream|server|link) *#? *[1-9]\d?$/i.test(label(e))&&visible(e))return {e,kind:'source'};
+    }
+  }
+  return null;
+}
 function skPrimary(){return [...document.querySelectorAll('video')].sort((a,b)=>b.videoWidth*b.videoHeight-a.videoWidth*a.videoHeight)[0];}
 function skApplyAudio(){
   if(!skOwned || !skAudio || skAudioPending || Date.now()<skAudioGestureUntil)return;
@@ -94,7 +122,16 @@ skAPI.runtime.onMessage.addListener((m,_s,respond)=>{
     return false;
   }
   // Autoplay ladder steps. The server decides which step runs next and confirms playback from health.
-  if(m.op==='play_control'){if(skOwned)document.querySelector(SK_PLAY_CONTROLS)?.click();respond(true);return false;}
+  if(m.op==='inspect_start'||m.op==='play_control'){
+    const control=skStartControl(m.allowSource===true);
+    if(m.op==='inspect_start')respond({kind:control?.kind});
+    else{
+      const clicked=!!control&&control.kind===m.kind;
+      if(clicked)control.e.click();
+      respond({clicked});
+    }
+    return false;
+  }
   if(m.op==='volume_control'){if(skOwned)document.querySelector(SK_UNMUTE_CONTROLS)?.click();respond(true);return false;}
   if(m.op==='pointer'){
     const v=[...document.querySelectorAll('video')].sort((a,b)=>b.videoWidth*b.videoHeight-a.videoWidth*a.videoHeight)[0];

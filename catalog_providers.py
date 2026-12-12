@@ -819,6 +819,7 @@ class Catalog:
     def __init__(self, health_path, providers=PROVIDERS, disabled=()):
         self.providers = tuple(p for p in providers if p.name not in set(disabled))
         self.health = ProviderHealth(health_path)
+        self.stall_until = {}
         self.reliability = PlaybackReliability(Path(health_path).with_name('playback-reliability.json'))
         self.last = None
         self.last_at = 0
@@ -972,7 +973,8 @@ class Catalog:
         # buffering, 1100+ min tracked); then consistent providers (coarse buckets so noise
         # cannot reshuffle), then the preferred height, viewers, English, HD.
         failing, failed = self.failing_hosts(), self.recently_failed()
-        return sorted(sources, key=lambda s: (s['url'] not in failed, (urlparse(s['url']).hostname or '').removeprefix('www.') not in failing, sport == 'hockey' and s['provider'] == 'onhockey', round(self.reliability.rating(s['provider'], sport, s['url'])['score'], 1),
+        now = time.time()
+        return sorted(sources, key=lambda s: (s['url'] not in failed, (urlparse(s['url']).hostname or '').removeprefix('www.') not in failing, self.stall_until.get((s['provider'], sport), 0) <= now, sport == 'hockey' and s['provider'] == 'onhockey', round(self.reliability.rating(s['provider'], sport, s['url'])['score'], 1),
                       round(self.health.score(s['provider']), 1), s.get('height') == PREFERRED_HEIGHT, *stream_rank(s)),
                       reverse=True)
 

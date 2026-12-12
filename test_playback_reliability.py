@@ -155,3 +155,34 @@ class KeeperEvidenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sum(r['buffering'] for r in rows),10)
         self.assertEqual(self.k._client.get.call_count,2)
         self.k.command.assert_not_awaited()
+
+    async def test_recent_provider_cluster_needs_independent_progress_and_expires(self):
+        await self.k._reconcile(self.plan(3))
+        k=self.k
+        k._browser_ready['firefox']=True
+        k.resources.snapshot={'state':'ok'}
+        k._client=MagicMock()
+        k._reliability_network_at=999
+        k._reliability_network_ok=True
+        sources=[fixtures.source(k.active_streams[str(i)].url,'viprow' if i<2 else 'ppv',100-i) for i in range(3)]
+        k.catalog.last={'matches':[dict(category='football',sources=sources)]}
+        for i in range(3):
+            k._frames[str(i),1]=(1000,dict(state='PLAYING',width=1280,height=720))
+            if i<2:k._buffer_watch[str(i)]=dict(provider='viprow',onset=995+i)
+        with patch('regular_browser.time.time',return_value=1000):
+            await k._reliability_tick()
+            self.assertFalse(k.catalog.stall_until)
+            k._progress['2',1]=999
+            k._buffer_watch['2']=dict(provider='ppv',onset=995)
+            await k._reliability_tick()
+            self.assertFalse(k.catalog.stall_until)
+            del k._buffer_watch['2']
+            k._reliability_network_ok=False
+            await k._reliability_tick()
+            self.assertFalse(k.catalog.stall_until)
+            k._reliability_network_ok=True
+            await k._reliability_tick()
+            self.assertEqual(k.catalog.rank(sources,'football')[0]['provider'],'ppv')
+            self.assertEqual(k.catalog.rank(sources,'american-football')[0]['provider'],'viprow')
+        with patch('regular_browser.time.time',return_value=1601):
+            self.assertEqual(k.catalog.rank(sources,'football')[0]['provider'],'viprow')

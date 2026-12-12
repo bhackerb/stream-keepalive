@@ -165,7 +165,22 @@ async function command(c) {
   }
   if(c.op==='play') return frameCommand(r.tabId,{op:c.op});
   // Autoplay ladder steps (0.2.11). The server picks the step; these only run in owned frames.
-  if(c.op==='play_control'||c.op==='pointer'||c.op==='volume_control') return frameCommand(r.tabId,{op:c.op});
+  if(c.op==='play_control'){
+    if(r.parked)return {clicked:false};
+    const frames=await api.webNavigation.getAllFrames({tabId:r.tabId});
+    if(!frames?.length||frames.length>50)return {clicked:false};
+    const allowSource=!r.userSource||c.catalog_source===true;
+    const choices=await Promise.all(frames.filter(f=>frameOk(f.url)).map(async f=>{
+      try{
+        const reply=await api.tabs.sendMessage(r.tabId,{sk:true,op:'inspect_start',allowSource},{frameId:f.frameId});
+        return {frameId:f.frameId,kind:reply?.kind};
+      }catch{return null;}
+    }));
+    const target=choices.find(x=>x?.kind==='play')||(allowSource&&choices.find(x=>x?.kind==='source'));
+    if(!target||r.parked||!await provesTab(await api.tabs.get(r.tabId),r))return {clicked:false};
+    return api.tabs.sendMessage(r.tabId,{sk:true,op:c.op,allowSource,kind:target.kind},{frameId:target.frameId});
+  }
+  if(c.op==='pointer'||c.op==='volume_control') return frameCommand(r.tabId,{op:c.op});
   if(c.op==='frame_rects') return api.tabs.sendMessage(r.tabId,{sk:true,op:'frame_rects'},{frameId:0});
   if(c.op==='seek'){
     const to=c.to,delta=c.delta;

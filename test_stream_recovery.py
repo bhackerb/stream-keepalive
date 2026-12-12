@@ -160,6 +160,38 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.k._recovery['0']['catalog']=True
         self.assertEqual(await self.k._recovery_sources(row,'https://mine.example/',[]),'https://b.example/2')
 
+    async def test_pasted_catalog_url_remains_pinned(self):
+        url='https://rotating.example/embed/x'
+        self.k.catalog.urls={url}
+        self.k._companion_info={'firefox':{'capabilities':['user-source-v1']}}
+        self.k.command=AsyncMock(return_value={'url':url,'userSource':True})
+        self.k._recovery['0']=dict(attempts=0,tried=[],url=url,user_source=True)
+        await self.k._open('0',url,'Game','firefox','session')
+        self.assertFalse(self.k._recovery['0'].get('catalog'))
+        self.assertIsNone(await self.k._recovery_sources(dict(id='0',sources=[fixtures.source('https://other.example/')]),url,[]))
+
+    async def test_exhausted_switch_does_not_block_dead_page_recovery(self):
+        await self.setup_stream()
+        record=self.k._recovery['0']=dict(attempts=0,tried=[],buffer_switches=BUFFER_SWITCH_BUDGET,buffer_switch=True)
+        await self.tick(1000)
+        self.assertNotIn('buffer_switch',record)
+        for state in ['BUFFERING','PLAYING','BUFFERING']:self.k._count_buffering('0',state)
+        self.assertNotIn('buffer_switch',record)
+        with patch('regular_browser.LAUNCH_NO_VIDEO_S',10**9):
+            await self.tick(1001);await self.tick(1062)
+        self.assertEqual([c.args[1] for c in self.k.command.await_args_list],['inventory','reload'])
+
+    async def test_pause_during_alternate_lookup_cancels_switch(self):
+        await self.setup_stream()
+        record=self.k._recovery['0']=dict(attempts=0,tried=[],buffer_switch=True)
+        async def alternate(*args):
+            self.k._frames['0',0]=(1000,dict(state='PAUSED',width=1280,height=720))
+            return 'https://streamed.pk/watch/0/admin/2'
+        self.k._recovery_sources=alternate
+        await self.tick(1000,'BUFFERING')
+        self.assertNotIn('buffer_switch',record)
+        self.assertEqual([c.args[1] for c in self.k.command.await_args_list],['inventory'])
+
     async def test_second_buffering_episode_switches_provider_without_spending_failure_attempts(self):
         await self.setup_stream()
         self.k.catalog.source_context=MagicMock(return_value=('ppv','american-football'))

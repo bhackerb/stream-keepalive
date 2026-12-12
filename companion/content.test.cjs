@@ -91,3 +91,22 @@ test('a manually muted player stays muted through script unmute and replacement'
  h.video.muted=false;h.video.fire('volumechange');assert.equal(h.video.muted,true);
  h.replace();await h.tick();assert.equal(h.video.muted,true);assert.equal(h.video.volume,.45);
 });
+test('startup skips hidden and outbound links, respects selected sources and manual URLs',async()=>{
+ let listener,hit,selected=false,clicks=0;
+ const control={textContent:'Play stream',closest:s=>s==='a[href]'?hit:null,
+  getAttribute:()=>null,getBoundingClientRect:()=>({left:0,top:0,width:80,height:40}),
+  contains:e=>e===control,click:()=>clicks++};
+ const group={querySelector:()=>selected,querySelectorAll:()=>[control]};
+ const document={addEventListener:()=>{},getElementById:()=>null,elementFromPoint:()=>control,
+  querySelectorAll:s=>s.startsWith('button,')?[control]:s.startsWith('.stream-selector')?[group]:[]};
+ const api={runtime:{onMessage:{addListener:f=>listener=f},sendMessage:async()=>({owned:true})}};
+ const style={visibility:'hidden',opacity:'1'};
+ vm.runInNewContext(fs.readFileSync(__dirname+'/content.js','utf8'),{browser:api,document,window:{},Date,setInterval:()=>{},getComputedStyle:()=>style});
+ await new Promise(setImmediate);
+ const click=(kind,allowSource=true)=>listener({sk:true,op:'play_control',kind,allowSource},{},()=>{});
+ click('play');style.visibility='visible';hit={getAttribute:()=> 'https://away.example/'};
+ click('play');assert.equal(clicks,0);
+ hit={getAttribute:()=> '#player'};click('play');assert.equal(clicks,1);
+ control.textContent='Stream 2';click('source',false);selected=true;click('source');assert.equal(clicks,1);
+ selected=false;click('source');assert.equal(clicks,2);
+});
