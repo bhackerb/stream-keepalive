@@ -216,8 +216,12 @@ def parse_streamfree(payload, now_ms):
     for item in payload.get('streams') or []:
         if not isinstance(item, dict):
             continue
+        # Current schedules publish iframe alone. Prefer legacy source lists when usable.
+        sources = item.get('sources')
+        urls = [u for u in sources if _https(u)] if isinstance(sources, list) else []
+        if not urls and _https(item.get('iframe')):
+            urls = [item['iframe']]
         if REDZONE.search(str(item.get('name') or '')):
-            urls = list(item.get('sources') or []) or [item.get('iframe')]
             events.append(redzone_event('streamfree', item.get('id'), [_stream(u, f'StreamFree RedZone {i + 1}', hd='1080' in str(u)) for i, u in enumerate(urls)], now_ms))
             continue
         start = _int(item.get('match_timestamp'))
@@ -227,7 +231,7 @@ def parse_streamfree(payload, now_ms):
         label = 'american football' if item.get('category') == 'football' else item.get('category')
         teams = [t.get('name') for t in (item.get('team1'), item.get('team2')) if isinstance(t, dict) and t.get('name')]
         viewers = _int(item.get('viewers'))
-        streams = [_stream(url, f'StreamFree {i + 1}', viewers=viewers, hd='1080' in url) for i, url in enumerate(item.get('sources') or [])]
+        streams = [_stream(url, f'StreamFree {i + 1}', viewers=viewers, hd='1080' in url) for i, url in enumerate(urls)]
         events.append(_event('streamfree', item.get('id'), item.get('name'), category_of(label, item.get('league')), start * 1000, streams,
                              teams=teams if len(teams) == 2 else None, viewers=viewers, live=True if start * 1000 <= now_ms else None))
     return events
@@ -799,6 +803,7 @@ class ProviderHealth:
             ok = [r for r in rows if r.get('ok')]
             last = rows[-1] if rows else {}
             out[p.name] = {
+                'empty_polls': sum(r.get('events') == 0 for r in ok),
                 'label': p.label, 'polls': len(rows), 'ok_rate': round(len(ok) / len(rows), 3) if rows else None,
                 'score': self.score(p.name), 'last_at': last.get('at'), 'last_ok': last.get('ok'), 'last_error': last.get('error'),
                 'mirror': last.get('mirror'), 'latency_ms': last.get('latency_ms'), 'events': last.get('events'),
@@ -851,6 +856,7 @@ class Catalog:
                 return parts[0][0], []
             return dict(good[0][0], mirror=provider.urls[0], latency_ms=max(p['latency_ms'] for p, _ in good)), [e for _, evs in good for e in evs]
         error = None
+        first_empty = None
         for url in provider.urls:
             started = time.monotonic()
             try:
@@ -875,9 +881,17 @@ class Catalog:
             if events is None:
                 error = error or f'{url}: unexpected payload'
                 continue
+            poll = {'ok': True, 'mirror': url, 'latency_ms': latency}
+            events = [e for e in events if (not e['end_ms'] or e['end_ms'] > now_ms - 900_000) and keep_unfinished(e, now_ms)]
+            if not events:
+                # A reachable idle schedule is still a success if no mirror has games.
+                first_empty = first_empty or poll
+                continue
             if provider.detail:
                 events = await self._expand_details(client, provider, events)
-            return {'ok': True, 'mirror': url, 'latency_ms': latency}, events
+            return poll, events
+        if first_empty:
+            return first_empty, []
         return {'ok': False, 'error': error}, []
 
     async def fetch(self, client, now_ms=None):
@@ -887,9 +901,8 @@ class Catalog:
         results = await asyncio.gather(*(self._fetch_provider(client, p, now_ms) for p in self.providers))
         events, polls = [], {}
         for provider, (poll, provider_events) in zip(self.providers, results):
-            fresh = [e for e in provider_events if (not e['end_ms'] or e['end_ms'] > now_ms - 900_000) and keep_unfinished(e, now_ms)]
-            polls[provider.name] = dict(poll, at=int(now_ms / 1000), events=len(fresh))
-            events.extend(fresh)
+            polls[provider.name] = dict(poll, at=int(now_ms / 1000), events=len(provider_events))
+            events.extend(provider_events)
         if not any(p['ok'] for p in polls.values()):
             for name, poll in polls.items():
                 self.health.record(name, poll)

@@ -326,6 +326,32 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(health['last_ok'])
         self.assertIn('text/html', health['last_error'])
 
+    async def test_streamfree_iframe_schedule_on_second_mirror(self):
+        provider = next(p for p in cp.PROVIDERS if p.name == 'streamfree')
+        rows = [
+            dict(id='a', name='Augsburg vs Dortmund', category='soccer', match_timestamp=NOW // 1000,
+                 iframe='https://example.org/soccer1080p', additional_sources=[]),
+            dict(id='b', name='Broncos vs Chiefs', category='football', league='NFL', match_timestamp=NOW // 1000,
+                 iframe='https://example.org/nfl', sources=[None, 'http://example.org/bad']),
+        ]
+        catalog = cp.Catalog(Path(self.tmp.name) / 'mirror.json', providers=(provider,))
+        result = await catalog.fetch(fake_client({provider.urls[0]: {'streams': []},
+                                                  provider.urls[1]: {'streams': rows}}), now_ms=NOW)
+        self.assertEqual(result['providers']['streamfree']['mirror'], provider.urls[1])
+        self.assertEqual(result['providers']['streamfree']['empty_polls'], 0)
+        self.assertEqual({m['category']: m['sources'][0]['url'] for m in result['matches']},
+                         {'football': rows[0]['iframe'], 'american-football': rows[1]['iframe']})
+
+    async def test_idle_primary_remains_success_when_backup_unreachable(self):
+        provider = next(p for p in cp.PROVIDERS if p.name == 'streamfree')
+        catalog = cp.Catalog(Path(self.tmp.name) / 'idle.json', providers=(provider,))
+        result = await catalog.fetch(fake_client({provider.urls[0]: {'streams': []}}), now_ms=NOW)
+        health = result['providers']['streamfree']
+        self.assertTrue(health['last_ok'])
+        self.assertEqual(health['mirror'], provider.urls[0])
+        self.assertEqual(health['empty_polls'], 1)
+        self.assertIsNone(health['coverage'])
+
     async def test_mirror_is_used_when_primary_fails(self):
         ppv = cp.PROVIDERS[0]
         result = await self.fetch(all_routes(**{ppv.urls[0]: aiohttp.ClientConnectionError('down'), ppv.urls[1]: PPV}))
