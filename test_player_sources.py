@@ -2,6 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock,patch
+from playback_reliability import PlaybackReliability
 from regular_browser import RegularBrowserKeeper
 from aiohttp.test_utils import TestClient,TestServer
 from api_server import StreamKeeperAPI
@@ -79,6 +80,44 @@ class SourcePickerTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(r['choices'][0]['current']);self.assertFalse(r['choices'][1]['current'])
         self.assertEqual(r['choices'][1]['language'],'ESPN Deportes · es')
         self.k._catalog.assert_awaited_once_with(max_age=60)
+    @patch.dict('os.environ', STREAMKEEPER_RELIABILITY_DISABLED='0')
+    async def test_catalog_sport_and_historical_ratings_for_every_choice(self):
+        path=Path(self.tmp.name)/'history.json'
+        history=PlaybackReliability(path,clock=lambda:304800)
+        sources=[dict(provider='ppv',label='Main',url='https://main.example/game'),
+                 dict(provider='ppv',label='Backup',url='https://www.backup.example/game')]
+        cases=[('soccer',72,.1001),('american-football',64,.2002)]
+        # Same provider and URLs across sports. Only the main feed has observations.
+        for sport,playing_steps,_ in cases:
+            for step in range(82):
+                health=dict(state='PLAYING' if step<=playing_steps else 'BUFFERING',
+                            current_time=15*min(step,playing_steps))
+                history.observe('game',sources[0]['url'],'ppv',sport,1,health,
+                                300000+15*step,network_ok=True)
+        history.save(force=True)
+        self.k.catalog.reliability=PlaybackReliability(path,clock=lambda:304800)
+        self.k.player_sources=RegularBrowserKeeper.player_sources.__get__(self.k)
+        with patch.object(self.k.catalog,'failing_hosts',return_value={'backup.example'}):
+            for sport,_,ratio in cases:
+                with self.subTest(sport=sport):
+                    self.k._catalog=AsyncMock(return_value={'matches':[
+                        dict(id='other',category='hockey',sources=[]),
+                        dict(id='game',category=sport,sources=sources)]})
+                    result=await self.k.player_sources('game',include_catalog=True)
+                    self.assertEqual(result['sport'],sport)
+                    self.assertCountEqual([c['url'] for c in result['choices']],[s['url'] for s in sources])
+                    for choice in result['choices']:
+                        backup=choice['url']==sources[1]['url']
+                        self.assertIs(choice['host_failing'],backup)
+                        rating=choice['reliability']
+                        self.assertEqual(rating['sport'],sport)
+                        self.assertEqual(rating['scope'],'provider' if backup else 'feed')
+                        # 1,200 measured seconds decay to 1,187 at the fixed read time.
+                        self.assertEqual(rating['observed_seconds'],1187)
+                        self.assertEqual(rating['confidence'],.659)
+                        self.assertEqual(rating['buffering_ratio'],ratio)
+        self.k.command.assert_not_awaited()
+
     async def test_api_game_sources_and_switch_are_authenticated_and_scoped(self):
         api=StreamKeeperAPI(self.k,self.k.config)
         client=TestClient(TestServer(api.app));await client.start_server()

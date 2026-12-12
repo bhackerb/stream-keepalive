@@ -852,7 +852,7 @@ class RegularBrowserKeeper:
             choices.append(dict(url=item['url'],source=labels.get(item['provider'],item['provider']),provider=item['provider'],number=counts[item['provider']],language=language[:80],hd=item.get('hd')is True,viewers=item.get('viewers'),current=item['url']==stream.url,
                                 reliability=self.catalog.reliability.rating(item['provider'],row['category'],item['url']),host_failing=(urlparse(item['url']).hostname or '').removeprefix('www.')in failing_hosts))
         # Wrestling games may also switch to a watch-wrestling embed resolved by Mithrandir.
-        return dict(stream_id=sid,choices=choices,wrestling=row.get('category')=='wrestling',user_source=custom)
+        return dict(stream_id=sid,sport=row['category'],choices=choices,wrestling=row.get('category')=='wrestling',user_source=custom)
 
     async def switch_source(self,sid=None,url=None,user_source=False):
         if type(user_source)is not bool:return '❌ Invalid supplied URL selection'
