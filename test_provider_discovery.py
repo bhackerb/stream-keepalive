@@ -44,3 +44,47 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
             try:
                 with self.assertRaises(OSError):await resolver.resolve('public.example')
             finally:await resolver.close()
+
+    async def test_rank_local_evidence_without_following_links(self):
+        pages = [
+            'Football streams',
+            '<script>NFL schedule</script><a href="/?q=soccer">Home</a>',
+            '<title>Just a moment...</title>NFL schedule',
+            '<a href="/nfl">NFL</a>',
+            '<h2>Premier League fixtures</h2><a href="/college-football/schedule">Today</a>',
+            '<a href="/nfl/event/12?token=secret">Denver vs Seattle</a>',
+            'NFL schedule',
+        ]
+        html = '<h3 id="live-sports">Sports</h3>' + ''.join(
+            f'<a href="https://p{i}.example/">Site</a>' for i in range(len(pages)))
+        client = MagicMock()
+        client.get.side_effect = [self.page(html)] + [
+            self.page(body, 403 if i == 6 else 200) for i, body in enumerate(pages)]
+        report = await scan(client)
+        rows = report['candidates']
+        self.assertEqual(client.get.call_count, 8)
+        self.assertEqual([r['coverage'] for r in rows],
+                         ['event_link', 'schedule', 'sport_only', 'generic', 'no_evidence', 'blocked', 'blocked'])
+        self.assertEqual(rows[0]['evidence']['nfl']['cue'], 'event')
+        self.assertEqual(set(rows[1]['evidence']), {'soccer', 'college_football'})
+        self.assertFalse(rows[-1]['evidence'] or rows[-2]['evidence'])
+        self.assertNotIn('secret', str(report))
+
+    async def test_rotation_retains_then_replaces_and_prunes(self):
+        directory = '<h3 id="live-sports">Sports</h3><a href="https://a.example/">A</a>'
+        both = directory + '<a href="https://b.example/">B</a>'
+        client = MagicMock()
+        client.get.side_effect = [self.page(both), self.page('NFL schedule'),
+                                  self.page(both), self.page('hello'),
+                                  self.page(directory), self.page('redirect', 302)]
+        with patch('provider_discovery.time.time', side_effect=[100, 200, 300]):
+            first = await scan(client, limit=1)
+            second = await scan(client, first, limit=1)
+            third = await scan(client, second, limit=1)
+        self.assertEqual(second['probed'], 1)
+        self.assertEqual([r['probed_at'] for r in second['candidates']], [100, 200])
+        self.assertFalse(second['candidates'][0]['new'])
+        self.assertEqual(third['seen'], {'https://a.example/': 300})
+        self.assertEqual(len(third['candidates']), 1)
+        self.assertEqual(third['candidates'][0]['coverage'], 'unavailable')
+        self.assertEqual(third['candidates'][0]['evidence'], {})

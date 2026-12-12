@@ -50,7 +50,18 @@ Only the server installs this timer; there is no duplicate laptop scan.
 `python3 provider_discovery.py` fetches FMHY's `https://fmhy.net/video#live-sports`,
 extracts public HTTPS site origins, and probes at most twenty per run, three at a
 time. Oldest/unprobed entries go first. The report `discovery-report.json` includes
-HTTP reachability, newly observed sites and unverified candidates. A reachable
+HTTP reachability and the latest probe per still-listed candidate (up to 200,
+newest retained). In version 2, `probed` counts only this run. Check each row's
+`probed_at` Unix timestamp for age. A failed recheck replaces earlier evidence.
+Older version 1 observations remain `unknown` until checked again.
+
+Rows rank event links and schedules first, then sport mentions alone, generic
+sports, no evidence, blocked pages, unavailable sites and unknowns. More target
+sports break ties before recency. `evidence` records one matched term and cue per
+sport from homepage text or anchor paths. Bare “football” is ambiguous. Explicit
+soccer or league names, NFL and college football terms qualify. These clues can
+include navigation or stale listings and miss JavaScript-rendered games. No event
+links are fetched. Every row remains `playback_verified: false`. A reachable
 homepage is not successful playback. New candidates require manual investigation,
 a tested adapter and reviewed code before being admitted to the catalog. This
 process does not invoke LLMs, send messages, create board/backlog cards, install

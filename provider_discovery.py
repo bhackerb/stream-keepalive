@@ -9,6 +9,7 @@ import asyncio
 import ipaddress
 import json
 import os
+import re
 import time
 from html.parser import HTMLParser
 from pathlib import Path
@@ -105,6 +106,87 @@ async def read_bounded(response, limit):
     return data.decode('utf-8', errors='replace')
 
 
+SPORTS = {
+    'soccer': re.compile(r'\b(soccer|premier league|epl|uefa|la liga|bundesliga|serie a|mls|champions league)\b'),
+    'nfl': re.compile(r'\b(nfl|national football league)\b'),
+    'college_football': re.compile(r'\b(ncaaf|cfb|ncaa football|college football)\b'),
+}
+SCHEDULE = re.compile(r'\b(schedules?|fixtures?|matchups?|games? today|today[’\x27]s games?)\b')
+EVENT = re.compile(r'\b(vs?|versus|matches|match|events?|games?)\b')
+BLOCK = re.compile(r'\b(access denied|verify (?:that )?you are human|checking your browser|just a moment|attention required|captcha required|security check)\b')
+ORDER = ('event_link', 'schedule', 'sport_only', 'generic', 'no_evidence', 'blocked', 'unavailable', 'unknown')
+
+
+class Coverage(HTMLParser):
+    """Examine local text and anchor paths only. Persist matched terms, never raw links."""
+    def __init__(self):
+        super().__init__()
+        self.parts = []
+        self.path = ''
+        self.skip = None
+        self.blocked = self.generic = False
+        self.best = {}
+
+    def handle_starttag(self, tag, attrs):
+        if self.skip:
+            return
+        if tag in ('script', 'style', 'template', 'noscript'):
+            self.skip = tag
+        elif tag == 'a':
+            self.flush()
+            href = dict(attrs).get('href') or ''
+            try:
+                link = urlsplit(href)
+                if link.scheme in ('', 'https', 'http') and link.path:
+                    self.path = link.path[:256]
+            except ValueError:
+                pass
+        elif tag in ('p', 'li', 'div', 'tr', 'br', 'h1', 'h2', 'h3', 'title', 'section'):
+            self.flush()
+
+    def handle_endtag(self, tag):
+        if self.skip:
+            if tag == self.skip:
+                self.skip = None
+        elif tag in ('a', 'p', 'li', 'div', 'tr', 'h1', 'h2', 'h3', 'title', 'section'):
+            self.flush()
+            if tag == 'a':
+                self.path = ''
+
+    def handle_data(self, data):
+        if not self.skip:
+            self.parts.append(data)
+
+    def flush(self):
+        text = ' '.join(self.parts).lower()
+        self.parts.clear()
+        self.blocked |= bool(BLOCK.search(text))
+        context = re.sub(r'[-_/\s]+', ' ', self.path.lower() + ' ' + text).strip()
+        self.generic |= bool(re.search(r'\b(sports?|football|american football|basketball|baseball|hockey)\b', context))
+        for sport, pattern in SPORTS.items():
+            match = pattern.search(context)
+            if not match:
+                continue
+            cue = SCHEDULE.search(context) if len(context) <= 320 else None
+            kind = 'schedule' if cue else 'sport_only'
+            if self.path and not cue and len(context) <= 320:
+                cue = EVENT.search(context) if self.path != '/' else None
+                if cue:
+                    kind = 'event_link'
+            if sport not in self.best or ORDER.index(kind) < ORDER.index(self.best[sport]['kind']):
+                self.best[sport] = dict(kind=kind, term=match.group(), cue=cue.group() if cue else None)
+
+    def result(self, status):
+        self.flush()
+        if self.blocked or status in (401, 403, 429, 451):
+            return 'blocked', {}
+        if status != 200:
+            return 'unavailable', {}
+        if not self.best:
+            return ('generic' if self.generic else 'no_evidence'), {}
+        return min((item['kind'] for item in self.best.values()), key=ORDER.index), self.best
+
+
 async def scan(client, previous=None, limit=20):
     previous = previous or {}
     async with client.get(DIRECTORY, allow_redirects=False) as response:
@@ -129,20 +211,40 @@ async def scan(client, previous=None, limit=20):
         async with semaphore:
             try:
                 async with client.get(url, allow_redirects=False) as response:
-                    await read_bounded(response, 512_000)
+                    body = await read_bounded(response, 512_000)
+                    parser = Coverage()
+                    if response.status == 200:
+                        parser.feed(body)
+                        parser.close()
+                    coverage, evidence = parser.result(response.status)
                     return dict(url=url, label=label, http_status=response.status,
                                 state='needs_review' if response.status == 200 else 'unavailable_or_redirected',
-                                new=url not in old, playback_verified=False)
-            except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError) as exc:
+                                coverage=coverage, evidence=evidence)
+            except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError, AssertionError) as exc:
                 return dict(url=url, label=label, state='probe_failed', error=type(exc).__name__,
-                            new=url not in old, playback_verified=False)
+                            coverage='unavailable', evidence={})
 
-    rows = await asyncio.gather(*(probe(url, label) for url, label in candidates[:limit]))
+    rows = await asyncio.gather(*(probe(url, label) for url, label in candidates[:max(0, min(limit, 20))]))
     now = int(time.time())
     seen = {url: old.get(url, 0) for url, _ in candidates}
     seen.update({row['url']: now for row in rows})
-    return dict(version=1, source=DIRECTORY+'#live-sports', scanned_at=now,
-                listed_candidates=len(candidates), probed=len(rows), candidates=rows, seen=seen,
+    # One latest observation per listed origin. Prefer fresh observations at the cap.
+    retained = {row['url']: row for row in previous.get('candidates', [])[:200]
+                if row.get('url') in seen}
+    retained.update({row['url']: row for row in rows})
+    results = []
+    for url, label in candidates:
+        if url in retained:
+            row = dict(retained[url], label=label, probed_at=seen[url],
+                       new=url not in old, playback_verified=False)
+            row.setdefault('coverage', 'unknown')
+            row.setdefault('evidence', {})
+            results.append(row)
+    results.sort(key=lambda row: -row['probed_at'])
+    results = results[:200]
+    results.sort(key=lambda row: (ORDER.index(row['coverage']), -len(row['evidence'])))
+    return dict(version=2, source=DIRECTORY+'#live-sports', scanned_at=now,
+                listed_candidates=len(candidates), probed=len(rows), candidates=results, seen=seen,
                 authority='Report only. Adding providers requires reviewed code; no playback changes.')
 
 
