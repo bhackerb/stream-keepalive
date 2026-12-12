@@ -77,14 +77,82 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
         client.get.side_effect = [self.page(both), self.page('NFL schedule'),
                                   self.page(both), self.page('hello'),
                                   self.page(directory), self.page('redirect', 302)]
-        with patch('provider_discovery.time.time', side_effect=[100, 200, 300]):
+        with patch('provider_discovery.time.time', side_effect=[100, 200, 604900]):
             first = await scan(client, limit=1)
             second = await scan(client, first, limit=1)
             third = await scan(client, second, limit=1)
         self.assertEqual(second['probed'], 1)
         self.assertEqual([r['probed_at'] for r in second['candidates']], [100, 200])
         self.assertFalse(second['candidates'][0]['new'])
-        self.assertEqual(third['seen'], {'https://a.example/': 300})
+        self.assertEqual(third['seen'], {'https://a.example/': 604900})
         self.assertEqual(len(third['candidates']), 1)
         self.assertEqual(third['candidates'][0]['coverage'], 'unavailable')
         self.assertEqual(third['candidates'][0]['evidence'], {})
+
+    async def run_week(self, pages, now, previous=None, limit=20):
+        directory = '<h3 id="live-sports">Sports</h3>' + ''.join(
+            f'<a href="{url}">Site</a>' for url in pages)
+        client = MagicMock()
+        client.get.side_effect = lambda url, **kw: self.page(directory if url == DIRECTORY else pages[url])
+        with patch('provider_discovery.time.time', return_value=now):
+            report = await scan(client, previous, limit)
+        probes = [call.args[0] for call in client.get.call_args_list[1:]]
+        self.assertEqual(len(set(probes)), report['probed'])
+        self.assertEqual(len(probes), report['probed'])
+        return report, set(probes)
+
+    async def test_weekly_refresh_and_immediate_catch_up(self):
+        urls = [f'https://p{i}.example/' for i in range(74)]
+        pages = dict.fromkeys(urls, 'Football')
+        pages[urls[0]] = 'Soccer fixtures'
+        pages[urls[1]] = '<a href="/nfl/event/1">Game</a>'
+        pages[urls[2]] = 'NCAAF schedule'
+        pages[urls[3]] = 'NFL'
+        start = 1800000000
+        report, first = await self.run_week(pages, start)
+        report, extra = await self.run_week(pages, start + 60, report)
+        self.assertFalse(first & extra)
+        self.assertEqual(report['seen'][urls[0]], start)
+        for week in range(1, 6):
+            now = start + week * 7 * 86400 - 3600
+            report, probes = await self.run_week(pages, now, report)
+            self.assertEqual(len(probes), 20)
+            self.assertTrue(set(urls[:3]) <= probes)
+            if week == 1:
+                self.assertNotIn(urls[3], probes)
+            fresh = {r['url'] for r in report['candidates']
+                     if r['coverage'] in ('schedule', 'event_link') and now - r['probed_at'] < 8 * 86400}
+            self.assertEqual(fresh, set(urls[:3]))
+        self.assertTrue(all(t > start + 60 for t in report['seen'].values()))
+
+    async def test_oversubscribed_rechecks_leave_room_for_rotation(self):
+        urls = [f'https://p{i}.example/' for i in range(74)]
+        pages = dict.fromkeys(urls, 'Soccer schedule')
+        pages[urls[18]] = 'NFL schedule'
+        pages[urls[19]] = 'College football schedule'
+        start = 1800000000
+        report, first = await self.run_week(pages, start)
+        for week in range(1, 9):
+            report, probes = await self.run_week(pages, start + week * 604800, report, limit=100)
+            self.assertEqual(len(probes), 20)
+            self.assertTrue(set(urls[18:20]) <= probes)
+            if week == 1:
+                self.assertEqual(len(first & probes), 8)
+        self.assertTrue(all(t > start for t in report['seen'].values()))
+
+    async def test_catch_up_with_spare_capacity_preserves_positive_timestamp(self):
+        pages = {'https://a.example/': 'NFL schedule'}
+        report, _ = await self.run_week(pages, 100)
+        retained, probes = await self.run_week(pages, 160, report)
+        self.assertFalse(probes)
+        self.assertEqual(retained['candidates'][0]['probed_at'], 100)
+        self.assertEqual(retained['candidates'][0]['coverage'], 'schedule')
+
+    async def test_new_arrivals_cannot_displace_all_stale_observations(self):
+        pages = {'https://old.example/': 'Football'}
+        report, _ = await self.run_week(pages, 100)
+        for week in (1, 2):
+            pages.update({f'https://w{week}p{i}.example/': 'Football' for i in range(25)})
+            report, probes = await self.run_week(pages, 100 + week * 604800, report)
+            self.assertEqual('https://old.example/' in probes, week == 2)
+            self.assertEqual(len(probes), 20)

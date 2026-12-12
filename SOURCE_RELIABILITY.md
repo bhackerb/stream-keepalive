@@ -49,7 +49,18 @@ Only the server installs this timer; there is no duplicate laptop scan.
 
 `python3 provider_discovery.py` fetches FMHY's `https://fmhy.net/video#live-sports`,
 extracts public HTTPS site origins, and probes at most twenty per run, three at a
-time. Oldest/unprobed entries go first. The report `discovery-report.json` includes
+time. Up to eight probes (40% rounded down) revisit listed origins with schedule
+or event-link evidence at least six days old. This allows for timer jitter ahead
+of Gwaihir’s eight-day freshness cutoff. Rechecks rotate across soccer, NFL and
+college football, oldest first within each sport. An origin counts once. Excess
+positives can still expire. Only a new probe refreshes the observation.
+
+Unused slots return to ordinary rotation. Unprobed origins go first, followed by
+the oldest observations. When new arrivals would fill all ordinary slots and
+there are at least three slots, one goes to the oldest observation at least eight
+days old. Positive observations under 24 hours old are skipped even if slots remain.
+
+The report `discovery-report.json` includes
 HTTP reachability and the latest probe per still-listed candidate (up to 200,
 newest retained). In version 2, `probed` counts only this run. Check each row's
 `probed_at` Unix timestamp for age. A failed recheck replaces earlier evidence.

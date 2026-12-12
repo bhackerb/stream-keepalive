@@ -187,6 +187,50 @@ class Coverage(HTMLParser):
         return min((item['kind'] for item in self.best.values()), key=ORDER.index), self.best
 
 
+def select_probes(candidates, retained, seen, now, limit):
+    """Choose from the current filtered directory, sorted oldest first."""
+    budget = max(0, min(limit, 20))
+    queues = {sport: [] for sport in SPORTS}
+    recent = set()
+    for url, label in candidates:
+        row = retained.get(url, {})
+        if not seen[url] or row.get('coverage') not in ('schedule', 'event_link'):
+            continue
+        age = now - seen[url]
+        for sport, queue in queues.items():
+            if row.get('evidence', {}).get(sport, {}).get('kind') not in ('schedule', 'event_link'):
+                continue
+            if 0 <= age < 86400:
+                recent.add(url)
+            elif age >= 6 * 86400:  # Allow for timer jitter and daylight saving changes.
+                queue.append((url, label))
+
+    selected = {}
+    reserve = budget * 2 // 5
+    while len(selected) < reserve:
+        added = False
+        for queue in queues.values():
+            if len(selected) == reserve:
+                break
+            for url, label in queue:
+                if url not in selected:
+                    selected[url] = label
+                    added = True
+                    break
+        if not added:
+            break
+
+    # Keep older observations moving even during sustained directory growth.
+    remaining = [(url, label) for url, label in candidates if url not in selected and url not in recent]
+    slots = budget - len(selected)
+    rotation = remaining[:slots]
+    if slots >= 3 and rotation and not seen[rotation[-1][0]]:
+        oldest = next((item for item in remaining if seen[item[0]] and now - seen[item[0]] >= 8 * 86400), None)
+        if oldest:
+            rotation[-1] = oldest
+    return list(selected.items()) + rotation
+
+
 async def scan(client, previous=None, limit=20):
     previous = previous or {}
     async with client.get(DIRECTORY, allow_redirects=False) as response:
@@ -224,13 +268,14 @@ async def scan(client, previous=None, limit=20):
                 return dict(url=url, label=label, state='probe_failed', error=type(exc).__name__,
                             coverage='unavailable', evidence={})
 
-    rows = await asyncio.gather(*(probe(url, label) for url, label in candidates[:max(0, min(limit, 20))]))
     now = int(time.time())
     seen = {url: old.get(url, 0) for url, _ in candidates}
-    seen.update({row['url']: now for row in rows})
-    # One latest observation per listed origin. Prefer fresh observations at the cap.
     retained = {row['url']: row for row in previous.get('candidates', [])[:200]
                 if row.get('url') in seen}
+    targets = select_probes(candidates, retained, seen, now, limit)
+    rows = await asyncio.gather(*(probe(url, label) for url, label in targets))
+    seen.update({row['url']: now for row in rows})
+    # One latest observation per listed origin. Prefer fresh observations at the cap.
     retained.update({row['url']: row for row in rows})
     results = []
     for url, label in candidates:
