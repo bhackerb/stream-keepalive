@@ -615,6 +615,21 @@ class RedZoneTests(unittest.TestCase):
                 cp.normalize_redzone(cp.parse_reedstreams(reed, SUNDAY_3PM_ET), SUNDAY_3PM_ET),
                 cp.parse_thetvapp(tva, SUNDAY_3PM_ET), cp.parse_ppv(ppv, SUNDAY_3PM_ET)]
 
+    def test_sunday_morning_redzone_is_selectable_but_not_live(self):
+        morning = SUNDAY_3PM_ET - 6 * 3600_000
+        events = cp.normalize_redzone([e for group in self.payloads() for e in group if e], morning)
+        with tempfile.TemporaryDirectory() as d:
+            matches = cp.Catalog(Path(d) / 'h.json')._merge(events, morning)
+        self.assertEqual([m['id'] for m in matches], ['2026-11-22-nfl-redzone'])
+        self.assertFalse(matches[0]['live'])
+        self.assertGreater(matches[0]['date'], morning)
+        from session_planner import build_plan
+        broncos = dict(id='broncos', title='Denver Broncos vs Raiders', category='american-football',
+                       date=matches[0]['date'] + 900_000, sources=[])
+        plan = build_plan(matches + [broncos], set(), {}, {'sports': ['american-football']},
+                          {'laptop': dict(x=0, y=0, width=1920, height=1080)}, morning)
+        self.assertEqual([g['title'] for g in plan['pending']], ['NFL RedZone', broncos['title']])
+
     def test_every_provider_channel_merges_into_one_live_redzone_game(self):
         events = [e for evs in self.payloads() for e in evs if e]
         self.assertEqual({e['provider'] for e in events}, {'streamfree', 'ninetyminutes', 'reedstreams', 'thetvapp', 'ppv'})

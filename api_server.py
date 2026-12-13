@@ -51,6 +51,7 @@ class StreamKeeperAPI:
         self.app.router.add_post("/settings", self.handle_settings)
         self.app.router.add_get("/health", self.handle_health)
         self.app.router.add_get("/browser/bridge", self.handle_bridge)
+        self.app.router.add_post("/browser/ensure-firefox", self.handle_ensure_firefox)
         self.app.router.add_post("/session", self.handle_session)
         self.app.router.add_post("/session-layout", self.handle_session_layout)
         self.app.router.add_get("/status", self.handle_status)
@@ -107,6 +108,15 @@ class StreamKeeperAPI:
         if not hasattr(self.keeper, "bridge"):
             return web.json_response({"error": "Enable regular browser mode first"}, status=409)
         return await self.keeper.bridge(request)
+
+    async def handle_ensure_firefox(self, request):
+        if not hasattr(self.keeper, "ensure_firefox"):
+            return web.json_response({"success": False, "message": "Regular browser mode required"}, status=409)
+        try:
+            await self.keeper.ensure_firefox()
+            return web.json_response({"success": True, "message": "Firefox companion ready"})
+        except (OSError, ValueError) as exc:
+            return web.json_response({"success": False, "message": str(exc)})
 
     async def handle_session(self, request):
         if not hasattr(self.keeper, "session_action"):

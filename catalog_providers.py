@@ -159,7 +159,7 @@ def redzone_window(now_ms):
     if now.weekday() != 6 or now.month not in (9, 10, 11, 12, 1):
         return None
     start, end = now.replace(hour=12, minute=45, second=0, microsecond=0), now.replace(hour=20, minute=0, second=0, microsecond=0)
-    return (int(start.timestamp() * 1000), int(end.timestamp() * 1000)) if start <= now < end else None
+    return (int(start.timestamp() * 1000), int(end.timestamp() * 1000)) if now < end else None
 
 
 def redzone_event(provider, pid, streams, now_ms):
@@ -167,11 +167,11 @@ def redzone_event(provider, pid, streams, now_ms):
     window = redzone_window(now_ms)
     if not window:
         return None
-    return _event(provider, pid, 'NFL RedZone', 'american-football', window[0], streams, teams=[], end_ms=window[1], live=True)
+    return _event(provider, pid, 'NFL RedZone', 'american-football', window[0], streams, teams=[], end_ms=window[1], live=now_ms >= window[0])
 
 
 def normalize_redzone(events, now_ms):
-    """Scheduled RedZone listings share one title/start; outside the broadcast they are dropped."""
+    """Scheduled RedZone listings share one title/start; Sunday morning listings remain pending."""
     out = []
     for e in events:
         if e and REDZONE.search(e['title']):

@@ -1,4 +1,4 @@
-"""Regular-browser control through an authenticated companion, without launching profiles.
+"""Regular-browser control through an authenticated companion, using the desktop profile.
 
 Only sustained, fresh NO_VIDEO or previously progressing BUFFERING evidence permits
 bounded session recovery. Explicit local keepalive protects one selected owned
@@ -152,6 +152,8 @@ class CompanionPage:
 
 class RegularBrowserKeeper:
     def __init__(self,config):
+        self._firefox_lock=asyncio.Lock()
+        self._firefox_retry_at=0
         self.config=config;self.browser_engine=config.get('browser',{}).get('engine','firefox')
         self.max_streams=config.get('session',{}).get('max_open_streams',config.get('streams',{}).get('max_streams',10))
         if type(self.max_streams)is not int or not 1<=self.max_streams<=40:raise ValueError('Stream capacity must be an integer from 1 to 40')
@@ -322,6 +324,29 @@ class RegularBrowserKeeper:
             self._local_care={};self._layout_ids=();self._manual_signature=();self._save()
             await self.refresh_displays()
             return {'success':True,'message':'Local viewing and keepalive settings saved',**self.extra_status()}
+    async def ensure_firefox(self):
+        """Explicit streaming demand only. The authenticated inventory is the readiness signal."""
+        async with self._firefox_lock:
+            if self._browser_ready.get('firefox'):
+                return
+            if time.monotonic()<self._firefox_retry_at:
+                raise ValueError('Firefox companion unavailable; waiting before retry')
+            self._firefox_retry_at=time.monotonic()+120
+            if 'firefox' not in self.connections:
+                check=await asyncio.create_subprocess_exec('pgrep','-u',str(os.getuid()),'-x','firefox|firefox-bin|firefox-esr',
+                                                           stdout=asyncio.subprocess.DEVNULL)
+                code=await check.wait()
+                if code not in (0,1):
+                    raise ValueError('Unable to check Firefox process')
+                if code==1 and 'firefox' not in self.connections:
+                    await asyncio.create_subprocess_exec('firefox',start_new_session=True)
+            for _ in range(80):
+                if self._browser_ready.get('firefox'):
+                    self._firefox_retry_at=0
+                    return
+                await asyncio.sleep(.25)
+            raise ValueError('Firefox companion inventory unavailable; transfers frozen')
+
     async def start_browser(self):
         self._client=aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12))
         await self.refresh_resources()
