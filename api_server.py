@@ -52,6 +52,7 @@ class StreamKeeperAPI:
         self.app.router.add_get("/health", self.handle_health)
         self.app.router.add_get("/browser/bridge", self.handle_bridge)
         self.app.router.add_post("/browser/ensure-firefox", self.handle_ensure_firefox)
+        self.app.router.add_post("/catalog/launch", self.handle_catalog_launch)
         self.app.router.add_post("/session", self.handle_session)
         self.app.router.add_post("/session-layout", self.handle_session_layout)
         self.app.router.add_get("/status", self.handle_status)
@@ -117,6 +118,18 @@ class StreamKeeperAPI:
             return web.json_response({"success": True, "message": "Firefox companion ready"})
         except (OSError, ValueError) as exc:
             return web.json_response({"success": False, "message": str(exc)})
+
+    async def handle_catalog_launch(self, request):
+        try:
+            body = await request.json()
+            if not isinstance(body, dict) or set(body) != {'id', 'title', 'sport', 'start_ms'}:
+                raise ValueError()
+            result = await asyncio.wait_for(self.keeper.launch_catalog_game(body, request.headers.get('X-Launch-Receipt')), 35)
+            return web.json_response(result)
+        except (ValueError, TypeError):
+            return web.json_response({'success': False}, status=409)
+        except Exception:
+            return web.json_response({'success': False}, status=503)
 
     async def handle_session(self, request):
         if not hasattr(self.keeper, "session_action"):

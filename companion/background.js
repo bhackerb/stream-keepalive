@@ -120,6 +120,8 @@ async function command(c) {
   if (c.op==='open') {
     if (typeof c.stream_id!=='string' || !/^[a-zA-Z0-9_-]{1,180}$/.test(c.stream_id) ||
       ('user_source'in c&&typeof c.user_source!=='boolean') || !(c.user_source===true?userSourceUrl(c.url):allowed(c.url))) throw Error('Unsupported stream');
+    if(c.ipadReceipt && (r || !await globalThis.consumeIpadLaunch?.(c)))
+      throw Error('No matching authorized launch');
     if(r){const tab=await recover(r);if(tab){
       if(r.url!==c.url||!!r.userSource!==(c.user_source===true))throw Error('Game already has a different owned source; close it first');
       r.tabId=tab.id;r.windowId=tab.windowId;await save();return r;
@@ -128,11 +130,14 @@ async function command(c) {
     if(missing[c.stream_id] && !c.allow_replacement)throw Error('Ownership lost; explicit session restart required');
     delete missing[c.stream_id];
     const record={url:c.url,token:crypto.randomUUID(),createdAt:Date.now(),created:true,session_id:c.session_id||null,startMuted:c.start_muted!==false,label:String(c.label||'Stream').slice(0,200),fill:true};
+    if(c.ipadReceipt)record.ipadReceipt=c.ipadReceipt;
     if(c.user_source===true)record.userSource=true;
     const saved=(await preferences())[c.stream_id];
     record.audio=saved?.session===record.session_id&&validAudio(saved.audio)?saved.audio:{muted:record.startMuted};record.audioRevision=0;
     all[c.stream_id]=record;await save();
-    const w=await api.windows.create({url:markedURL(record),type:'popup',focused:false});
+    const options={url:markedURL(record),type:'popup',focused:false};
+    const w=isFirefox && globalThis.openForSharing
+      ? await globalThis.openForSharing(record,options) : await api.windows.create(options);
     const tab=w.tabs?.[0] || (await api.tabs.query({windowId:w.id}))[0];
     if(!tab)throw Error('Browser did not return a tab');
     record.tabId=tab.id;record.windowId=w.id;createdHere.add(tab.id);
@@ -204,7 +209,7 @@ function connect() {
       queue=queue.catch(()=>{}).then(async()=>{try {await send({id:c.id,result:await command(c)});} catch(e){await send({id:c.id,error:String(e.message||e)});}});
     });
     port.onDisconnect.addListener(()=>{console.warn('StreamKeeper native bridge:',api.runtime.lastError?.message || 'disconnected');port=null;connecting=false;setTimeout(connect,5000);});
-    port.postMessage({event:'hello',browser:isFirefox?'firefox':'chromium',version:api.runtime.getManifest().version,capabilities:['audio-v1','primary-volume-v1','seek-v1','playback-metrics-v1','onhockey-v1','user-source-v1']});
+    port.postMessage({event:'hello',browser:isFirefox?'firefox':'chromium',version:api.runtime.getManifest().version,capabilities:['audio-v1','primary-volume-v1','seek-v1','playback-metrics-v1','onhockey-v1','user-source-v1',...(isFirefox?['ipad-launch-v1']:[])]});
     void scheduleInventory();
   } catch { port=null;setTimeout(connect,5000); }
   connecting=false;

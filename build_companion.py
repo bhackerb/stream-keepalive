@@ -25,7 +25,10 @@ def build():
         if browser=='chrome':manifest.update(key=key,minimum_chrome_version='106',background={'service_worker':'background.js'})
         else:
             manifest['permissions']=base['permissions']+['sessions']
-            manifest.update(background={'scripts':['background.js']},browser_specific_settings={'gecko':{'id':'streamkeeper@bhackerb.local','strict_min_version':'153.0','data_collection_permissions':{'required':['none']}}})
+            manifest['content_scripts']=base['content_scripts']+[{'matches':['https://gwaihir.bhackerb.com/*'],'js':['streaming.js'],'run_at':'document_idle'}]
+            for file in ('choose.js','choose.html','ipad.js','streaming.js','sharing.html','sharing.js'):
+                shutil.copy2(ROOT/'companion'/file,target/file)
+            manifest.update(version='0.2.15',options_ui={'page':'sharing.html'},background={'scripts':['background.js','ipad.js']},browser_specific_settings={'gecko':{'id':'streamkeeper@bhackerb.local','strict_min_version':'153.0','data_collection_permissions':{'required':['none'],'optional':['websiteContent']}}})
         (target/'manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
         for file in ('background.js','content.js'):shutil.copy2(ROOT/'companion'/file,target/file)
     shutil.make_archive(str(ROOT/'build'/'streamkeeper-firefox'),'zip',ROOT/'build'/'companion'/'firefox')

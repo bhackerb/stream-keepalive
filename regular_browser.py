@@ -533,8 +533,46 @@ class RegularBrowserKeeper:
         snapshot=await self.refresh_resources()
         if self.config.get('session',{}).get('memory_guard',True)and snapshot['state']!='ok':
             raise ValueError('New streams deferred: '+snapshot['message']+'; existing streams preserved')
-    async def _open(self,sid,url,label,browser,session_id=None,allow_replacement=False):
+    async def launch_catalog_game(self, approved, receipt):
+        sid = approved.get('id')
+        if (any(not isinstance(approved.get(k), str) or not approved[k].strip() for k in ('title', 'sport'))
+                or type(approved.get('start_ms')) is not int):
+            raise ValueError('Incomplete game identity')
+        if not isinstance(receipt, str) or not re.fullmatch('[a-f0-9]{32}', receipt):
+            raise ValueError('Missing launch receipt')
+        if 'ipad-launch-v1' not in self._companion_info.get('firefox',{}).get('capabilities',[]):
+            raise ValueError('Upgrade Firefox Companion')
+        if not isinstance(sid, str) or not re.fullmatch(r'[a-zA-Z0-9_-]{1,180}', sid):
+            raise ValueError('Invalid catalog ID')
+        async with self._lock:
+            catalog = await self._catalog(max_age=0, stale_ok=0)
+            rows = [m for m in catalog['matches'] if m['id'] == sid]
+            if len(rows) != 1 or not 0 <= time.time()*1000-catalog['fetched_at'] < 30000:
+                raise ValueError('No fresh unique match')
+            row = rows[0]
+            if (row.get('stable_start') is not True or type(row.get('date')) is not int
+                    or row.get('date') != approved['start_ms'] or row.get('title') != approved['title']
+                    or row.get('category') != approved['sport']):
+                raise ValueError('Game identity changed')
+            if (row['live'] is not True or not 0 < row['date'] < 253402300799000 or
+                    not row['sources'] or not self._browser_ready.get('firefox') or
+                    sid in self.suppressed | self._ownership_lost | self._releasing):
+                raise ValueError('Unavailable game')
+            existing = self.active_streams.get(sid)
+            if existing:
+                if existing.browser != 'firefox' or existing.parked:
+                    raise ValueError('Conflicting stream')
+                return dict(success=True, id=sid, opened=False)
+            if sid in self._recovery:
+                raise ValueError('Existing recovery state')
+            source = self.catalog.rank(row['sources'], row['category'])[0]['url']
+            await self._open(sid, source, row['title'], 'firefox', receipt=receipt)
+            return dict(success=True, id=sid, opened=True, receipt=receipt)
+
+    async def _open(self,sid,url,label,browser,session_id=None,allow_replacement=False,receipt=None):
         async with self._opening_lock:
+            if receipt and (not self._openable(sid) or sid in self._recovery):
+                raise ValueError('Stream state changed')
             if sid in self.active_streams:return
             selected=self._recovery.get(sid,{})
             user_source=selected.get('user_source')is True and selected.get('url')==url
@@ -551,7 +589,9 @@ class RegularBrowserKeeper:
             if (host=='onhockey.tv'or host.endswith('.onhockey.tv'))and 'onhockey-v1'not in self._companion_info.get(browser,{}).get('capabilities',[]):
                 raise ValueError('OnHockey needs signed companion 0.2.6 or later; existing streams preserved')
             await self._check_open_resources()
-            record=await self.command(browser,'open',stream_id=sid,url=url,label=label,session_id=session_id,start_muted=self.config.get('session',{}).get('start_muted',True),allow_replacement=allow_replacement,**({'user_source':True}if user_source else {}))
+            record=await self.command(browser,'open',stream_id=sid,url=url,label=label,session_id=session_id,start_muted=self.config.get('session',{}).get('start_muted',True),allow_replacement=allow_replacement,**({'ipadReceipt':receipt} if receipt else {}),**({'user_source':True}if user_source else {}))
+            if receipt and (not isinstance(record,dict) or record.get('ipadReceipt') != receipt):
+                raise ValueError('Launch receipt mismatch')
             if user_source and(not isinstance(record,dict)or record.get('url')!=url or record.get('userSource')is not True):
                 raise ValueError('Browser did not confirm the selected URL; source remains saved for retry')
             if catalog:
@@ -1153,6 +1193,11 @@ class RegularBrowserKeeper:
         playback={m['id']:self.catalog.rank(m['sources'],m['category'])[0]['url']for m in selected if m['sources']}
         ready_ids=live_ids|{m['id']for m in selected if m['id']in playback and now_ms-1800000<=m['date']<=now_ms+lead}
         plan=build_plan(matches,ready_ids,viewers,spec,displays,now_ms,until_ms)
+        stable = {m['id'] for m in selected if m.get('stable_start') is True}
+        for row in plan['live'] + plan['pending']:
+            row['stable_start'] = row['id'] in stable
+        for row in plan['pending']:
+            row['source_ready'] = bool(playback.get(row['id']))
         for row in plan['live']:
             row['playback_url']=playback.get(row['id']);row['source_ready']=bool(playback.get(row['id']));row['prestart']=row['id']not in live_ids and row['start_ms']>now_ms;row['live']=row['id']in live_ids
         return plan

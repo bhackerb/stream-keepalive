@@ -136,11 +136,11 @@ def _https(url):
     return isinstance(url, str) and url.startswith('https://') and len(url) <= 2048 and not re.search(r'[\s\\]', url)
 
 
-def _event(provider, pid, title, category, start_ms, streams, *, teams=None, end_ms=None, live=None, viewers=None):
+def _event(provider, pid, title, category, start_ms, streams, *, teams=None, end_ms=None, live=None, viewers=None, poll_time=False):
     streams = [s for s in streams if _https(s.get('url'))]
     if not isinstance(start_ms, int) or start_ms <= 0 or not title or not streams:
         return None
-    return {'provider': provider, 'pid': str(pid), 'title': str(title).strip()[:200], 'category': category,
+    return {'poll_time': poll_time, 'provider': provider, 'pid': str(pid), 'title': str(title).strip()[:200], 'category': category,
             'teams': teams if teams is not None else split_teams(title), 'start_ms': start_ms, 'end_ms': end_ms,
             'live': live, 'viewers': viewers, 'streams': streams}
 
@@ -470,7 +470,7 @@ def parse_watchsports(page, now_ms):
                            f'WatchSports ({count.group(1)} streams)' if count else 'WatchSports page')]
         # Listing rows carry no kickoff time, only a live state, so the poll time anchors them.
         events.append(_event('watchsports', href, title, category_of(WATCHSPORTS_SPORTS.get(sport, sport), title),
-                             now_ms, streams, live=True))
+                             now_ms, streams, live=True, poll_time=True))
     return events
 
 
@@ -548,7 +548,7 @@ def parse_thetvapp(page, now_ms):
             title = title[:-len(sport) - 1].strip()
         events.append(_event('thetvapp', fields['href'].rsplit('/', 1)[-1], title,
                              category_of(THETVAPP_SPORTS.get(sport.lower(), sport), title), now_ms,
-                             [_stream(fields['href'], 'TheTVApp player')], live=True))
+                             [_stream(fields['href'], 'TheTVApp player')], live=True, poll_time=True))
     return events
 
 
@@ -1038,6 +1038,10 @@ class Catalog:
                         seen.add(s['url'])
                         sources.append(dict(s, provider=e['provider']))
             matches.append({
+                # Keep ordinary playback ranking intact. Gym needs a dated listing
+                # for both the displayed title and the actual kickoff.
+                'stable_start': not best.get('anchored') and not best.get('poll_time') and any(
+                    e['start_ms'] == start and not e.get('anchored') and not e.get('poll_time') for e in dated),
                 'id': mid, 'title': best['title'], 'category': primary['category'], 'date': start, 'live': live,
                 'teams': {'home': {'name': teams[0]}, 'away': {'name': teams[1]}} if teams else {},
                 'viewers': max(viewers) if viewers else None, 'providers': sorted({e['provider'] for e in cluster}),
