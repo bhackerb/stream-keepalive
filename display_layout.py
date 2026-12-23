@@ -128,16 +128,23 @@ def plan_layout(displays: dict, display: str, mode: str, stream_ids: list[str]) 
             continue
         if name == "gpc":
             n = len(selected)
+            if n == 0:
+                continue
             columns, rows = optimal_grid_shape(region["width"], region["height"], n)
-            for i, sid in enumerate(selected):
-                row, col = divmod(i, columns)
-                row_columns = min(columns, n - row * columns)
-                x0 = region["width"] * col // row_columns
-                x1 = region["width"] * (col + 1) // row_columns
+            # Distribute streams evenly across rows (e.g. 10 -> 3,3,2,2) so there are zero empty holes.
+            base_per_row, extra = divmod(n, rows)
+            row_counts = [base_per_row + (1 if r < extra else 0) for r in range(rows)]
+            idx = 0
+            for row, row_columns in enumerate(row_counts):
                 y0 = region["height"] * row // rows
                 y1 = region["height"] * (row + 1) // rows
-                result.append({"stream_id": sid, "display": name, "x": region["x"] + x0,
-                               "y": region["y"] + y0, "width": x1 - x0, "height": y1 - y0})
+                for col in range(row_columns):
+                    sid = selected[idx]
+                    idx += 1
+                    x0 = region["width"] * col // row_columns
+                    x1 = region["width"] * (col + 1) // row_columns
+                    result.append({"stream_id": sid, "display": name, "x": region["x"] + x0,
+                                   "y": region["y"] + y0, "width": x1 - x0, "height": y1 - y0})
             continue
         # The second monitor never shows a 3-up grid: three streams use 2x2 with one empty cell.
         n = 4 if name == "secondary" and len(selected) == 3 else len(selected)

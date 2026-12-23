@@ -157,6 +157,17 @@ class Win32ProbeAndPlacementTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(placed[0]["width"], 2560 * 2 // 3)
         self.assertEqual(placed[0]["height"], 1600 * 2 // 3)
 
+    def test_gpc_10_games_fills_100_percent_with_balanced_rows(self):
+        displays = {"gpc": {"x": 0, "y": 0, "width": 2560, "height": 1600, "max_streams": 12}}
+        placed = plan_layout(displays, "gpc", "grid", [f"g{i}" for i in range(10)])
+        total_area = sum(p["width"] * p["height"] for p in placed)
+        self.assertEqual(total_area, 2560 * 1600)
+        # Rows should be balanced 3, 3, 2, 2 (no 3+3+3+1 empty slots)
+        by_y = {}
+        for p in placed:
+            by_y.setdefault(p["y"], []).append(p)
+        self.assertEqual([len(by_y[y]) for y in sorted(by_y)], [3, 3, 2, 2])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,7 +1,7 @@
 """Validated, fixed display slots for manual game placement and future reservations."""
 import re
 from display_layout import CAPACITIES,plan_layout
-PRESETS={'tv':(1,),'comm':(1,),'widescreen':(1,2,4,6),'secondary':(1,2,4),'laptop':(1,2,4),'gpc':(1,2,4,6,8,9,12)}
+PRESETS={'tv':(1,),'comm':(1,),'widescreen':(1,2,4,6),'secondary':(1,2,4),'laptop':(1,2,4),'gpc':(1,2,3,4,5,6,7,8,9,10,11,12)}
 def validate_manual_layout(body,displays):
     if not isinstance(body,dict):raise ValueError('Expected layout object')
     presets=body.get('presets',{})
