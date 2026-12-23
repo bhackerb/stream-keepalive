@@ -9,10 +9,12 @@ import asyncio
 import json
 import math
 import stat
+import sys
 from pathlib import Path
 import os
 import re
 import shutil
+from display_layout import CAPACITIES, optimal_max_streams
 
 KEYS=('x','y','width','height')
 
@@ -64,7 +66,15 @@ def bind_displays(configured,outputs):
             # Cast-only displays have no physical output; their window is mirrored, not shown.
             availability[name]='connected';displays[name]={**region,'output':'virtual'};continue
         connector=region.get('output')
-        candidates=[o for o in outputs if o['name']==connector] if connector else []
+        if connector=='primary':
+            enabled=[o for o in outputs if o.get('connected')and o.get('enabled')and o['name']not in used]
+            primaries=[o for o in enabled if o.get('primary')]
+            candidates=primaries[:1]if primaries else (enabled[:1]if len(enabled)==1 else [])
+        elif connector=='largest':
+            enabled=[o for o in outputs if o.get('connected')and o.get('enabled')and o['name']not in used]
+            candidates=[max(enabled,key=lambda o:o.get('width',0)*o.get('height',0))]if enabled else []
+        else:
+            candidates=[o for o in outputs if o['name']==connector] if connector else []
         if not connector and name=='laptop':candidates=[o for o in outputs if re.match(r'^(eDP|LVDS|DSI)(-|\d|$)',o['name'],re.I)]
         if not candidates and not connector:
             candidates=[o for o in outputs if o.get('enabled') and all(o.get(k)==region.get(k)for k in KEYS)]
@@ -78,10 +88,24 @@ def bind_displays(configured,outputs):
             availability[name]='disconnected';continue
         if output['name'] in used:
             availability[name]='unknown';continue
-        used.add(output['name']);availability[name]='connected';displays[name]={**region,**{k:output[k]for k in KEYS},'output':output['name']}
+        used.add(output['name']);availability[name]='connected'
+        bound={**region,**{k:output[k]for k in KEYS},'output':output['name']}
+        if region.get('auto_capacity')is True:
+            cap=region.get('max_streams',CAPACITIES.get(name,12))
+            bound['max_streams']=optimal_max_streams(output['width'],output['height'],min_tile_width=region.get('min_tile_width',640),cap=cap)
+        displays[name]=bound
     return displays,availability
 
 async def probe_displays(configured,preferred_backend=None):
+    if preferred_backend=='win32' or (sys.platform=='win32' and preferred_backend not in ('kwin','x11')):
+        try:
+            from win32_windows import probe_monitors
+            use_work_area=any(isinstance(r,dict)and r.get('work_area')is True for r in configured.values())
+            outputs=await asyncio.to_thread(probe_monitors,use_work_area)
+            displays,availability=bind_displays(configured,outputs)
+            return {'state':'available','backend':'win32','message':'Connected Windows displays detected','outputs':outputs,'displays':displays,'availability':availability}
+        except (OSError,ValueError,TypeError):
+            return {'state':'unknown','backend':'win32','message':'Connected Windows displays could not be verified; window placement paused','outputs':[],'displays':{},'availability':{name:'unknown'for name in configured}}
     backend='kscreen' if preferred_backend=='kwin'or os.environ.get('WAYLAND_DISPLAY')or os.environ.get('XDG_SESSION_TYPE')=='wayland' else 'xrandr'
     command=shutil.which('kscreen-doctor' if backend=='kscreen' else 'xrandr')
     try:

@@ -1,9 +1,33 @@
-"""Bounded Linux resource snapshots; never collect page URLs or command lines."""
+"""Bounded system resource snapshots; never collect page URLs or command lines."""
+import ctypes
 import os
+import sys
 import time
 from pathlib import Path
 
 GIB = 1024 ** 3
+
+
+class _MEMORYSTATUSEX(ctypes.Structure):
+    _fields_ = [
+        ("dwLength", ctypes.c_uint32),
+        ("dwMemoryLoad", ctypes.c_uint32),
+        ("ullTotalPhys", ctypes.c_uint64),
+        ("ullAvailPhys", ctypes.c_uint64),
+        ("ullTotalPageFile", ctypes.c_uint64),
+        ("ullAvailPageFile", ctypes.c_uint64),
+        ("ullTotalVirtual", ctypes.c_uint64),
+        ("ullAvailVirtual", ctypes.c_uint64),
+        ("ullAvailExtendedVirtual", ctypes.c_uint64),
+    ]
+
+
+def _win32_memory():
+    status = _MEMORYSTATUSEX()
+    status.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+    if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+        raise OSError("GlobalMemoryStatusEx failed")
+    return int(status.ullTotalPhys), int(status.ullAvailPhys), max(0, int(status.ullTotalPageFile - status.ullAvailPageFile))
 
 
 def fields(path):
@@ -27,6 +51,25 @@ class ResourceMonitor:
 
     def sample(self):
         now = self.clock()
+        if sys.platform == 'win32' and self.proc == Path('/proc'):
+            try:
+                total, available, swap_used = _win32_memory()
+                if total <= 0 or not 0 <= available <= total:
+                    raise ValueError('Invalid memory sample')
+            except (OSError, ValueError):
+                self.snapshot = {'state': 'unavailable', 'message': 'Windows memory diagnostics unavailable'}
+                return self.snapshot
+            reasons = ['Less than 10% RAM or 2 GiB available'] if available < max(2 * GIB, total * .10) else []
+            self.snapshot = {
+                'state': 'pressure' if reasons else 'ok',
+                'sampled_at': time.time(),
+                'message': '; '.join(reasons) if reasons else 'Memory headroom available',
+                'memory': {'total_bytes': total, 'available_bytes': available, 'swap_used_bytes': swap_used},
+                'memory_pressure_avg10': {},
+                'browsers': {name: {'rss_bytes': 0, 'swap_bytes': 0, 'cpu_percent': 0, 'processes': 0, 'largest_processes': []} for name in ('firefox', 'chromium')},
+                'note': 'Windows GlobalMemoryStatusEx physical memory snapshot.',
+            }
+            return self.snapshot
         try:
             mem = fields(self.proc / 'meminfo')
             total, available = mem['MemTotal'], mem['MemAvailable']

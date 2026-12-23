@@ -781,7 +781,7 @@ class ProviderHealth:
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             temp = self.path.with_suffix('.tmp')
-            fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+            fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_NOFOLLOW', 0), 0o600)
             with os.fdopen(fd, 'w') as f:
                 f.write(json.dumps({'polls': self.polls, 'aliases': self.aliases}))
             temp.replace(self.path)

@@ -1,6 +1,40 @@
 """Deterministic stream layout planning; coordinates are desktop pixels."""
+import math
 
-CAPACITIES = {"tv": 1, "comm": 1, "widescreen": 6, "secondary": 4, "laptop": 4}
+CAPACITIES = {"tv": 1, "comm": 1, "widescreen": 6, "secondary": 4, "laptop": 4, "gpc": 12}
+
+
+def optimal_grid_shape(width: int, height: int, count: int) -> tuple[int, int]:
+    """Choose (columns, rows) maximizing fitted 16:9 video area for count streams."""
+    if count <= 1:
+        return (1, 1)
+    best_shape = (1, count)
+    best_score = (-1.0, -1, 0)
+    for cols in range(1, count + 1):
+        rows = math.ceil(count / cols)
+        cell_w = width / cols
+        cell_h = height / rows
+        video_w = min(cell_w, cell_h * 16.0 / 9.0)
+        video_area = video_w * (video_w * 9.0 / 16.0)
+        empty_cells = cols * rows - count
+        # Prefer largest 16:9 video area, then fewest empty cells, then fewer rows on landscape.
+        score = (round(video_area, 2), -empty_cells, -rows if width >= height else -cols)
+        if score > best_score:
+            best_score = score
+            best_shape = (cols, rows)
+    return best_shape
+
+
+def optimal_max_streams(width: int, height: int, min_tile_width: int = 640, cap: int = 12) -> int:
+    """Largest stream count (1..cap) whose optimal 16:9 tile stays at least min_tile_width px wide."""
+    cap = max(1, min(int(cap), 16))
+    best = 1
+    for n in range(1, cap + 1):
+        cols, rows = optimal_grid_shape(width, height, n)
+        video_w = min(width / cols, (height / rows) * 16.0 / 9.0)
+        if video_w >= min_tile_width:
+            best = n
+    return best
 
 
 def plan_layout(displays: dict, display: str, mode: str, stream_ids: list[str]) -> list[dict]:
@@ -30,6 +64,19 @@ def plan_layout(displays: dict, display: str, mode: str, stream_ids: list[str]) 
     remaining = list(stream_ids)
     for name, region, capacity in regions:
         selected, remaining = remaining[:capacity], remaining[capacity:]
+        if name == "gpc":
+            n = len(selected)
+            columns, rows = optimal_grid_shape(region["width"], region["height"], n)
+            for i, sid in enumerate(selected):
+                row, col = divmod(i, columns)
+                row_columns = min(columns, n - row * columns)
+                x0 = region["width"] * col // row_columns
+                x1 = region["width"] * (col + 1) // row_columns
+                y0 = region["height"] * row // rows
+                y1 = region["height"] * (row + 1) // rows
+                result.append({"stream_id": sid, "display": name, "x": region["x"] + x0,
+                               "y": region["y"] + y0, "width": x1 - x0, "height": y1 - y0})
+            continue
         # The second monitor never shows a 3-up grid: three streams use 2x2 with one empty cell.
         n = 4 if name == "secondary" and len(selected) == 3 else len(selected)
         columns = 1 if n <= 1 or region["height"] > region["width"] else (3 if n > 4 else 2)

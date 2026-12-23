@@ -8,18 +8,32 @@ from native_host import NAME, GECKO_ID
 
 def install(configure=False):
     build()
-    launcher=ROOT/'build'/'streamkeeper-native-host'
-    # Shell single quoting supports spaces and prevents command expansion.
-    def quote(value):return "'"+str(value).replace("'", "'\"'\"'")+"'"
     import sys
-    launcher.write_text('#!/bin/sh\nexec '+quote(sys.executable)+' '+quote(ROOT/'native_host.py')+' "$@"\n')
-    launcher.chmod(0o700)
-    base={'name':NAME,'description':'StreamKeeper regular-browser bridge','path':str(launcher),'type':'stdio'}
     cid=extension_id((ROOT/'companion'/'public-key.txt').read_text().strip())
-    for directory,allow in [(Path.home()/'.config/google-chrome/NativeMessagingHosts',{'allowed_origins':['chrome-extension://'+cid+'/']}),
-                            (Path.home()/'.mozilla/native-messaging-hosts',{'allowed_extensions':[GECKO_ID]})]:
-        directory.mkdir(parents=True,exist_ok=True)
-        path=directory/(NAME+'.json');path.write_text(json.dumps({**base,**allow},indent=2)+'\n');path.chmod(0o600)
+    if sys.platform=='win32':
+        import winreg
+        launcher=ROOT/'build'/'streamkeeper-native-host.cmd'
+        launcher.write_text(f'@echo off\r\n"{sys.executable}" "{ROOT / "native_host.py"}" %*\r\n')
+        base={'name':NAME,'description':'StreamKeeper regular-browser bridge','path':str(launcher),'type':'stdio'}
+        manifests=[
+            (ROOT/'build'/(NAME+'.firefox.json'),{'allowed_extensions':[GECKO_ID]},r'Software\Mozilla\NativeMessagingHosts'+'\\'+NAME),
+            (ROOT/'build'/(NAME+'.chrome.json'),{'allowed_origins':['chrome-extension://'+cid+'/']},r'Software\Google\Chrome\NativeMessagingHosts'+'\\'+NAME),
+        ]
+        for manifest_path,allow,reg_subkey in manifests:
+            manifest_path.write_text(json.dumps({**base,**allow},indent=2)+'\n')
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER,reg_subkey)as key:
+                winreg.SetValueEx(key,'',0,winreg.REG_SZ,str(manifest_path))
+    else:
+        launcher=ROOT/'build'/'streamkeeper-native-host'
+        # Shell single quoting supports spaces and prevents command expansion.
+        def quote(value):return "'"+str(value).replace("'", "'\"'\"'")+"'"
+        launcher.write_text('#!/bin/sh\nexec '+quote(sys.executable)+' '+quote(ROOT/'native_host.py')+' "$@"\n')
+        launcher.chmod(0o700)
+        base={'name':NAME,'description':'StreamKeeper regular-browser bridge','path':str(launcher),'type':'stdio'}
+        for directory,allow in [(Path.home()/'.config/google-chrome/NativeMessagingHosts',{'allowed_origins':['chrome-extension://'+cid+'/']}),
+                                (Path.home()/'.mozilla/native-messaging-hosts',{'allowed_extensions':[GECKO_ID]})]:
+            directory.mkdir(parents=True,exist_ok=True)
+            path=directory/(NAME+'.json');path.write_text(json.dumps({**base,**allow},indent=2)+'\n');path.chmod(0o600)
     if configure:
         import yaml
         path=ROOT/'config.yaml';config=yaml.safe_load(path.read_text())

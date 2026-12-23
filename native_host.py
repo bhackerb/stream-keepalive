@@ -33,26 +33,38 @@ def write_message(stream,value):
 
 def launch_allowed(args):
     chrome='chrome-extension://'+extension_id((ROOT/'companion'/'public-key.txt').read_text().strip())+'/'
+    if args and args[0]==chrome and all(a.startswith('--parent-window=')for a in args[1:]):return True
     # Firefox passes native-manifest path followed by Gecko extension ID.
-    return args==[chrome] or (len(args)==2 and Path(args[0]).name==NAME+'.json' and args[1]==GECKO_ID)
+    if len(args)==2 and args[1]==GECKO_ID:
+        name=args[0].replace('\\','/').rsplit('/',1)[-1].lower()
+        return name in (NAME+'.json',NAME+'.firefox.json')
+    return False
 
 async def run():
     if not launch_allowed(sys.argv[1:]):raise ValueError('Unrecognized browser extension')
+    if sys.platform=='win32':
+        import msvcrt,os
+        msvcrt.setmode(sys.stdin.fileno(),os.O_BINARY)
+        msvcrt.setmode(sys.stdout.fileno(),os.O_BINARY)
     config=yaml.safe_load((ROOT/'config.yaml').read_text())
     api=config.get('api',{});key=api.get('api_key','')
     if not key or key=='YOUR_API_KEY':raise ValueError('Native bridge requires configured API authentication')
     url=f"http://127.0.0.1:{int(api.get('port',8890))}/browser/bridge"
-    reader=asyncio.StreamReader()
-    protocol=asyncio.StreamReaderProtocol(reader)
-    await asyncio.get_running_loop().connect_read_pipe(lambda:protocol,sys.stdin.buffer)
-    async def read_async():
-        try:header=await reader.readexactly(4)
-        except asyncio.IncompleteReadError:return None
-        size=struct.unpack('=I',header)[0]
-        if not 0<size<=MAX_MESSAGE:raise ValueError('Native message too large')
-        value=json.loads(await reader.readexactly(size))
-        if not isinstance(value,dict):raise ValueError('Expected native object')
-        return value
+    if sys.platform=='win32':
+        async def read_async():
+            return await asyncio.to_thread(read_message,sys.stdin.buffer)
+    else:
+        reader=asyncio.StreamReader()
+        protocol=asyncio.StreamReaderProtocol(reader)
+        await asyncio.get_running_loop().connect_read_pipe(lambda:protocol,sys.stdin.buffer)
+        async def read_async():
+            try:header=await reader.readexactly(4)
+            except asyncio.IncompleteReadError:return None
+            size=struct.unpack('=I',header)[0]
+            if not 0<size<=MAX_MESSAGE:raise ValueError('Native message too large')
+            value=json.loads(await reader.readexactly(size))
+            if not isinstance(value,dict):raise ValueError('Expected native object')
+            return value
     # Disconnect exits. The browser owns retry/backoff, avoiding orphan children.
     async with aiohttp.ClientSession(headers={'Authorization':'Bearer '+key}) as session:
         async with session.ws_connect(url,max_msg_size=MAX_MESSAGE) as ws:

@@ -157,9 +157,10 @@ class PlaybackReliability:
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             temp = self.path.with_suffix('.tmp')
-            fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+            fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_NOFOLLOW', 0), 0o600)
             with os.fdopen(fd, 'w') as handle:
-                os.fchmod(handle.fileno(), 0o600)
+                if hasattr(os, 'fchmod'):
+                    os.fchmod(handle.fileno(), 0o600)
                 json.dump(dict(version=1, rows=self.rows), handle, allow_nan=False)
             temp.replace(self.path)
             self.last_save = self.clock()

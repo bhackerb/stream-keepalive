@@ -24,6 +24,9 @@ import json
 import logging
 import os
 import math
+import shutil
+import subprocess
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -205,9 +208,10 @@ class RegularBrowserKeeper:
         for sid,stream in self.active_streams.items():stream.health_monitor.stats['recovery_count']=self._recovery.get(sid,{}).get('attempts',0)
         value={'local_care':{k:v for k,v in self._local_care.items()if k in ('attempts','last_action','next_retry')},'viewing_mode':self.viewing_mode,'local_keepalive':self.local_keepalive,'recovery':self._recovery,'releasing':sorted(self._releasing),'group_epochs':self._group_epochs,'manual_layout':self.manual_layout,'saved_layout':self.saved_layout,'session':self.session,'suppressed':sorted(self.suppressed),'ownership_lost':sorted(self._ownership_lost),'slot_rows':self._slot_rows,'layout_ids':list(self._layout_ids),'visible_ids':list(self._visible_ids),'streams':{sid:{'url':s.url,'label':s.team,'browser':s.browser,'started_at':s.started_at,'session_id':s.session_id,'parked':s.parked,'user_source':getattr(s,'user_source',False)}for sid,s in self.active_streams.items()}}
         self.state_path.parent.mkdir(parents=True,exist_ok=True);temp=self.state_path.with_suffix('.tmp')
-        fd=os.open(temp,os.O_WRONLY|os.O_CREAT|os.O_TRUNC|os.O_NOFOLLOW,0o600)
+        fd=os.open(temp,os.O_WRONLY|os.O_CREAT|os.O_TRUNC|getattr(os,'O_NOFOLLOW',0),0o600)
         with os.fdopen(fd,'w')as f:
-            os.fchmod(f.fileno(),0o600);f.write(json.dumps(value,allow_nan=False))
+            if hasattr(os,'fchmod'):os.fchmod(f.fileno(),0o600)
+            f.write(json.dumps(value,allow_nan=False))
         temp.replace(self.state_path)
     def _add(self,sid,r):
         for key in list(self._frames):
@@ -298,9 +302,21 @@ class RegularBrowserKeeper:
                 async with self._lock:await self._recover_no_video(self.plan,phase='launch')
             except asyncio.CancelledError:raise
             except Exception:log.exception('Launch watch failed; streams preserved')
+    def _layout_backend(self):
+        backend=self.config.get('layout',{}).get('backend')
+        if backend=='win32' or (sys.platform=='win32' and backend not in ('kwin','x11')):return 'win32'
+        return backend
     async def refresh_displays(self):
-        self.display_probe=await probe_displays(self.config.get('layout',{}).get('displays',{}),self.config.get('layout',{}).get('backend'))
+        previous=self.display_probe.get('displays',{})
+        self.display_probe=await probe_displays(self.config.get('layout',{}).get('displays',{}),self._layout_backend())
         self._display_checked=time.time()
+        current=self.display_probe.get('displays',{})
+        if previous and current and any(
+            previous.get(n,{}).get(k)!=current.get(n,{}).get(k)
+            for n in set(previous)|set(current) for k in ('x','y','width','height')
+        ):
+            # Remote/virtual display resize invalidates cached window geometry so windows reflow.
+            self._manual_signature=();self._layout_ids=()
         return self.display_probe
     def _displays(self):
         if self.display_probe.get('state')!='available':raise ValueError('Connected display detection unavailable; existing windows preserved')
@@ -333,13 +349,24 @@ class RegularBrowserKeeper:
                 raise ValueError('Firefox companion unavailable; waiting before retry')
             self._firefox_retry_at=time.monotonic()+120
             if 'firefox' not in self.connections:
-                check=await asyncio.create_subprocess_exec('pgrep','-u',str(os.getuid()),'-x','firefox|firefox-bin|firefox-esr',
-                                                           stdout=asyncio.subprocess.DEVNULL)
-                code=await check.wait()
-                if code not in (0,1):
-                    raise ValueError('Unable to check Firefox process')
-                if code==1 and 'firefox' not in self.connections:
-                    await asyncio.create_subprocess_exec('firefox',start_new_session=True)
+                if sys.platform=='win32':
+                    check=await asyncio.create_subprocess_exec('tasklist','/FI','IMAGENAME eq firefox.exe','/NH',
+                                                               stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.DEVNULL)
+                    out,_=await check.communicate()
+                    running=b'firefox.exe' in out.lower()
+                    if not running and 'firefox' not in self.connections:
+                        ff_exe=shutil.which('firefox') or r'C:\Program Files\Mozilla Firefox\firefox.exe'
+                        if not os.path.exists(ff_exe):raise ValueError('Firefox executable not found')
+                        flags=getattr(subprocess,'DETACHED_PROCESS',0)|getattr(subprocess,'CREATE_NEW_PROCESS_GROUP',0)
+                        await asyncio.create_subprocess_exec(ff_exe,creationflags=flags)
+                else:
+                    check=await asyncio.create_subprocess_exec('pgrep','-u',str(os.getuid()),'-x','firefox|firefox-bin|firefox-esr',
+                                                               stdout=asyncio.subprocess.DEVNULL)
+                    code=await check.wait()
+                    if code not in (0,1):
+                        raise ValueError('Unable to check Firefox process')
+                    if code==1 and 'firefox' not in self.connections:
+                        await asyncio.create_subprocess_exec('firefox',start_new_session=True)
             for _ in range(80):
                 if self._browser_ready.get('firefox'):
                     self._firefox_retry_at=0
@@ -995,7 +1022,7 @@ class RegularBrowserKeeper:
     async def _maintain_tv_focus(self):
         # Only the active full-size TV slot is maintained. Escape disables fill
         # in the companion; respect that explicit exit until Restore is clicked.
-        if not self.session or self.config.get('layout',{}).get('backend')=='kwin':return
+        if not self.session or self._layout_backend() in ('kwin','win32'):return
         placements=[p for p in (self.plan or {}).get('placements',[])if p.get('display')=='tv']
         tv=self._displays().get('tv',{})
         if len(placements)!=1:return
@@ -1142,8 +1169,12 @@ class RegularBrowserKeeper:
                 if not region or p['x']<region['x']or p['y']<region['y']or p['x']+p['width']>region['x']+region['width']or p['y']+p['height']>region['y']+region['height']:raise ValueError('Placement targets an unavailable display or stale desktop geometry')
             borderless=self.config.get('layout',{}).get('borderless',True) is not False
             if any(p['stream_id'] not in self.active_streams for p in placements):raise ValueError('Unknown stream')
-            if self.config.get('layout',{}).get('backend')=='kwin':
+            backend=self._layout_backend()
+            if backend=='kwin':
                 from kwin_layout import arrange_windows
+                result=await arrange_windows(self.active_streams,placements,borderless=borderless)
+            elif backend=='win32':
+                from win32_windows import arrange_windows
                 result=await arrange_windows(self.active_streams,placements,borderless=borderless)
             else:
                 from x11_windows import window_for_page,move_window,wait_window_matches

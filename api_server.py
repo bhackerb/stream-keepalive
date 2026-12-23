@@ -561,9 +561,10 @@ class StreamKeeperAPI:
 
         self._runner = web.AppRunner(self.app)
         await self._runner.setup()
-        site = web.TCPSite(self._runner, "0.0.0.0", self.port)
+        host = self.api_config.get("host", "0.0.0.0")
+        site = web.TCPSite(self._runner, host, self.port)
         await site.start()
-        logger.info(f"API server started on port {self.port}")
+        logger.info(f"API server started on {host}:{self.port}")
 
     async def stop(self):
         """Stop the API server."""
