@@ -40,7 +40,7 @@ from manual_layout import validate_manual_layout,manual_placements
 from session_planner import build_plan, validate_spec, reserve_sports
 from resource_monitor import ResourceMonitor
 from user_source import validate_user_source_url, USER_SOURCE_CAPABILITY, USER_SOURCE_VERSION
-from catalog_providers import Catalog, CatalogUnavailable, stream_rank
+from catalog_providers import Catalog, CatalogUnavailable, stream_rank, default_ssl_context
 
 from os_click import click_point
 log=logging.getLogger('stream-keeper.regular')
@@ -393,7 +393,9 @@ class RegularBrowserKeeper:
             raise ValueError('Firefox companion inventory unavailable; transfers frozen')
 
     async def start_browser(self):
-        self._client=aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12))
+        ssl_ctx=default_ssl_context()
+        connector=aiohttp.TCPConnector(ssl=ssl_ctx)if ssl_ctx else None
+        self._client=aiohttp.ClientSession(connector=connector,timeout=aiohttp.ClientTimeout(total=12))
         await self.refresh_resources()
         await self.refresh_displays()
         self._task=asyncio.create_task(self._loop())

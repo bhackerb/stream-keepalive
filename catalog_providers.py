@@ -12,6 +12,7 @@ import json
 import math
 import os
 import re
+import ssl
 import time
 import unicodedata
 from urllib.parse import urlparse
@@ -27,6 +28,15 @@ from playback_reliability import PlaybackReliability
 
 ET = ZoneInfo('America/New_York')
 USER_AGENT = 'Mozilla/5.0 (X11; Linux x86_64; rv:131.0) Gecko/20100101 Firefox/131.0'
+
+
+def default_ssl_context():
+    """Prefer certifi's Mozilla CA bundle when installed (fixes Windows OpenSSL with Let's Encrypt ECDSA chains)."""
+    try:
+        import certifi
+        return ssl.create_default_context(cafile=certifi.where())
+    except ImportError:
+        return None
 RECENT_FAILURE_S = 3 * 3600  # a source that failed is tried last for this long
 PROVIDER_TIMEOUT_S = 6  # one hung provider must not hold the whole merged catalog hostage (was the 12s session timeout)
 KNOWN_URL_TTL_S = 12 * 3600  # catalog URLs stay recognised for a whole game day, not just the last two polls
@@ -621,7 +631,7 @@ class Provider:
 
 PROVIDERS = (
     Provider('ppv', 'PPV.ST', ('https://api.ppv.st/api/streams', 'https://api.ppv.cx/api/streams'), parse_ppv),
-    Provider('streamfree', 'StreamFree', ('https://strmfree.st/api/v1/streams', 'https://streamfree.top/api/v1/streams'), parse_streamfree),
+    Provider('streamfree', 'StreamFree', ('https://strmfree.st/api/v1/streams', 'https://strmfree.pk/api/v1/streams', 'https://streamfree.top/api/v1/streams'), parse_streamfree),
     Provider('timstreams', 'TimStreams', ('https://timst.top/api/live-upcoming', 'https://tim-streams.com/api/live-upcoming'), parse_timstreams),
     Provider('rockylive', 'Rockylive', ('https://rockylive.st/api/events.php?limit=1000', 'https://rockylive.st/api-event.php'), parse_rockylive),
     Provider('cdnlivetv', 'CDN Live TV', ('https://api.cdnlivetv.is/api/v1/events/sports/',), parse_cdnlivetv),
@@ -630,7 +640,7 @@ PROVIDERS = (
     Provider('viprow', 'VipRow', tuple(f'https://viprow.im/sports/{slug}/x/1/' for slug in VIPROW_SPORTS), parse_viprow, kind='html', merge=True),
     Provider('streamic', 'Streami', ('https://streamic.st/api/getEvents.php',), parse_streamic, kind='json64',
              headers=(('Referer', 'https://streamic.st/'),)),
-    Provider('matchora', 'Matchora', ('https://matchora.to/api/v1/schedule?watchable=1',), parse_matchora),
+    Provider('matchora', 'Matchora', ('https://matchora.st/api/v1/schedule?watchable=1', 'https://matchora.to/api/v1/schedule?watchable=1'), parse_matchora),
     Provider('ninetyminutes', '90minutes', ('https://www.90minutes.pro/api/streams',), parse_ninetyminutes,
              headers=(('Referer', 'https://www.90minutes.pro/'),)),
     Provider('sportsbite', 'SportsBite', ('https://sportsbite.org/api/forestgump/matches',), parse_sportsbite,
@@ -1055,7 +1065,9 @@ class Catalog:
 async def _probe(rounds, interval):
     """Manual consistency check: python3 catalog_providers.py [rounds] [interval_seconds]."""
     catalog = Catalog(Path(os.environ.get('STREAMKEEPER_HEALTH', 'provider-health.json')))
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12)) as client:
+    ssl_ctx = default_ssl_context()
+    connector = aiohttp.TCPConnector(ssl=ssl_ctx) if ssl_ctx else None
+    async with aiohttp.ClientSession(connector=connector, timeout=aiohttp.ClientTimeout(total=12)) as client:
         for n in range(rounds):
             try:
                 result = await catalog.fetch(client)

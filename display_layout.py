@@ -5,23 +5,28 @@ CAPACITIES = {"tv": 1, "comm": 1, "widescreen": 6, "secondary": 4, "laptop": 4, 
 
 
 def optimal_grid_shape(width: int, height: int, count: int) -> tuple[int, int]:
-    """Choose (columns, rows) maximizing fitted 16:9 video area for count streams."""
+    """Choose (max_columns, rows) maximizing total balanced-row 16:9 video area for count streams."""
     if count <= 1:
         return (1, 1)
     best_shape = (1, count)
-    best_score = (-1.0, -1, 0)
-    for cols in range(1, count + 1):
-        rows = math.ceil(count / cols)
-        cell_w = width / cols
+    best_score = None
+    for rows in range(1, count + 1):
+        base, extra = divmod(count, rows)
+        row_counts = [base + (1 if r < extra else 0) for r in range(rows)]
         cell_h = height / rows
-        video_w = min(cell_w, cell_h * 16.0 / 9.0)
-        video_area = video_w * (video_w * 9.0 / 16.0)
-        empty_cells = cols * rows - count
-        # Prefer largest 16:9 video area, then fewest empty cells, then fewer rows on landscape.
-        score = (round(video_area, 2), -empty_cells, -rows if width >= height else -cols)
-        if score > best_score:
+        total_area = 0.0
+        min_area = float("inf")
+        for rc in row_counts:
+            cell_w = width / rc
+            video_w = min(cell_w, cell_h * 16.0 / 9.0)
+            area = video_w * (video_w * 9.0 / 16.0)
+            total_area += area * rc
+            min_area = min(min_area, area)
+        # Prefer largest total 16:9 video area across balanced rows, then largest minimum tile, then fewer rows on landscape.
+        score = (round(total_area, 1), round(min_area, 1), -rows if width >= height else -max(row_counts))
+        if best_score is None or score > best_score:
             best_score = score
-            best_shape = (cols, rows)
+            best_shape = (max(row_counts), rows)
     return best_shape
 
 

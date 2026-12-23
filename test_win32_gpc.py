@@ -157,16 +157,22 @@ class Win32ProbeAndPlacementTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(placed[0]["width"], 2560 * 2 // 3)
         self.assertEqual(placed[0]["height"], 1600 * 2 // 3)
 
-    def test_gpc_10_games_fills_100_percent_with_balanced_rows(self):
+    def test_gpc_5_and_10_games_fill_100_percent_with_balanced_rows(self):
         displays = {"gpc": {"x": 0, "y": 0, "width": 2560, "height": 1600, "max_streams": 12}}
-        placed = plan_layout(displays, "gpc", "grid", [f"g{i}" for i in range(10)])
-        total_area = sum(p["width"] * p["height"] for p in placed)
-        self.assertEqual(total_area, 2560 * 1600)
-        # Rows should be balanced 3, 3, 2, 2 (no 3+3+3+1 empty slots)
-        by_y = {}
-        for p in placed:
-            by_y.setdefault(p["y"], []).append(p)
-        self.assertEqual([len(by_y[y]) for y in sorted(by_y)], [3, 3, 2, 2])
+        for n, expected_rows in ((5, [3, 2]), (7, [3, 2, 2]), (10, [4, 3, 3])):
+            placed = plan_layout(displays, "gpc", "grid", [f"g{i}" for i in range(n)])
+            total_area = sum(p["width"] * p["height"] for p in placed)
+            self.assertEqual(total_area, 2560 * 1600)
+            by_y = {}
+            for p in placed:
+                by_y.setdefault(p["y"], []).append(p)
+            self.assertEqual([len(by_y[y]) for y in sorted(by_y)], expected_rows)
+
+    def test_matchora_and_streamfree_mirrors_updated(self):
+        from catalog_providers import PROVIDERS
+        by_name = {p.name: p for p in PROVIDERS}
+        self.assertIn("https://matchora.st/api/v1/schedule?watchable=1", by_name["matchora"].urls)
+        self.assertIn("https://strmfree.pk/api/v1/streams", by_name["streamfree"].urls)
 
     def test_dynamic_gpc_display_preserves_session_and_manual_layout_on_reload(self):
         import json, tempfile
