@@ -119,6 +119,44 @@ class Win32ProbeAndPlacementTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(launch_allowed([f"C:\\Users\\Ben\\stream-keepalive\\build\\{NAME}.firefox.json", GECKO_ID]))
         self.assertFalse(launch_allowed(["C:\\evil.json", GECKO_ID]))
 
+    def test_spotlight_layout_hero_and_non_overlapping_tiles(self):
+        displays = {"gpc": {"x": 0, "y": 0, "width": 2560, "height": 1600, "max_streams": 12}}
+        for n in (1, 2, 4, 6, 8, 9, 12):
+            ids = [f"g{i}" for i in range(n)]
+            placed = plan_layout(displays, "gpc", "spotlight", ids)
+            self.assertEqual(len(placed), n)
+            for p in placed:
+                self.assertGreaterEqual(p["x"], 0)
+                self.assertGreaterEqual(p["y"], 0)
+                self.assertLessEqual(p["x"] + p["width"], 2560)
+                self.assertLessEqual(p["y"] + p["height"], 1600)
+                self.assertGreater(p["width"], 0)
+                self.assertGreater(p["height"], 0)
+            # Zero pairwise overlap
+            for i in range(len(placed)):
+                a = placed[i]
+                for j in range(i + 1, len(placed)):
+                    b = placed[j]
+                    overlap = (a["x"] < b["x"] + b["width"] and b["x"] < a["x"] + a["width"]
+                               and a["y"] < b["y"] + b["height"] and b["y"] < a["y"] + a["height"])
+                    self.assertFalse(overlap, f"Overlap for n={n}: {a} vs {b}")
+            if n > 1:
+                hero_area = placed[0]["width"] * placed[0]["height"]
+                for side in placed[1:]:
+                    self.assertGreater(hero_area, side["width"] * side["height"])
+
+    def test_manual_layout_preserves_spotlight_style(self):
+        displays = {"gpc": {"x": 0, "y": 0, "width": 2560, "height": 1600, "max_streams": 12}}
+        layout = validate_manual_layout({
+            "presets": {"gpc": 6},
+            "layout_style": "spotlight",
+            "assignments": [{"game_id": f"g{i}", "display": "gpc", "slot": i} for i in range(6)],
+        }, displays)
+        self.assertEqual(layout.get("layout_style"), "spotlight")
+        placed = manual_placements(layout, displays, {f"g{i}" for i in range(6)})
+        self.assertEqual(placed[0]["width"], 2560 * 2 // 3)
+        self.assertEqual(placed[0]["height"], 1600 * 2 // 3)
+
 
 if __name__ == "__main__":
     unittest.main()

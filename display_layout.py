@@ -37,9 +37,68 @@ def optimal_max_streams(width: int, height: int, min_tile_width: int = 640, cap:
     return best
 
 
+def _plan_spotlight(region: dict, selected: list[str], name: str) -> list[dict]:
+    """Hero slot 0 enlarged (~60-67%), remaining games tiled cleanly along right and bottom."""
+    n = len(selected)
+    if n == 0:
+        return []
+    ox, oy, w, h = region["x"], region["y"], region["width"], region["height"]
+    if n == 1:
+        return [{"stream_id": selected[0], "display": name, "x": ox, "y": oy, "width": w, "height": h}]
+    out = []
+    if n <= 4:
+        hero_w = w * 2 // 3
+        out.append({"stream_id": selected[0], "display": name, "x": ox, "y": oy, "width": hero_w, "height": h})
+        side = selected[1:]
+        for i, sid in enumerate(side):
+            y0 = h * i // len(side)
+            y1 = h * (i + 1) // len(side)
+            out.append({"stream_id": sid, "display": name, "x": ox + hero_w, "y": oy + y0, "width": w - hero_w, "height": y1 - y0})
+        return out
+    if n <= 8:
+        hero_w = w * 2 // 3
+        hero_h = h * 2 // 3
+        out.append({"stream_id": selected[0], "display": name, "x": ox, "y": oy, "width": hero_w, "height": hero_h})
+        right = selected[1:3]
+        for i, sid in enumerate(right):
+            y0 = hero_h * i // len(right)
+            y1 = hero_h * (i + 1) // len(right)
+            out.append({"stream_id": sid, "display": name, "x": ox + hero_w, "y": oy + y0, "width": w - hero_w, "height": y1 - y0})
+        bottom = selected[3:]
+        for i, sid in enumerate(bottom):
+            x0 = w * i // len(bottom)
+            x1 = w * (i + 1) // len(bottom)
+            out.append({"stream_id": sid, "display": name, "x": ox + x0, "y": oy + hero_h, "width": x1 - x0, "height": h - hero_h})
+        return out
+    # 9..12 streams: 60%x60% hero, 2-column right rail spanning full height, bottom strip under hero.
+    hero_w = w * 3 // 5
+    hero_h = h * 3 // 5
+    out.append({"stream_id": selected[0], "display": name, "x": ox, "y": oy, "width": hero_w, "height": hero_h})
+    rest = selected[1:]
+    bottom_count = 3 if n >= 10 else 2
+    right = rest[:-bottom_count]
+    bottom = rest[-bottom_count:]
+    r_cols = 2
+    r_rows = math.ceil(len(right) / r_cols)
+    rw = w - hero_w
+    for i, sid in enumerate(right):
+        row, col = divmod(i, r_cols)
+        row_cols = min(r_cols, len(right) - row * r_cols)
+        x0 = rw * col // row_cols
+        x1 = rw * (col + 1) // row_cols
+        y0 = h * row // r_rows
+        y1 = h * (row + 1) // r_rows
+        out.append({"stream_id": sid, "display": name, "x": ox + hero_w + x0, "y": oy + y0, "width": x1 - x0, "height": y1 - y0})
+    for i, sid in enumerate(bottom):
+        x0 = hero_w * i // len(bottom)
+        x1 = hero_w * (i + 1) // len(bottom)
+        out.append({"stream_id": sid, "display": name, "x": ox + x0, "y": oy + hero_h, "width": x1 - x0, "height": h - hero_h})
+    return out
+
+
 def plan_layout(displays: dict, display: str, mode: str, stream_ids: list[str]) -> list[dict]:
-    if mode not in ("grid", "side-by-side", "focus"):
-        raise ValueError("mode must be grid, side-by-side, or focus")
+    if mode not in ("grid", "side-by-side", "focus", "spotlight"):
+        raise ValueError("mode must be grid, side-by-side, focus, or spotlight")
     names = [n for n in ("widescreen", "laptop", "secondary") if n in displays] if display == "dock" else [display]
     if len(set(stream_ids)) != len(stream_ids):
         raise ValueError("stream_ids must be unique")
@@ -55,7 +114,7 @@ def plan_layout(displays: dict, display: str, mode: str, stream_ids: list[str]) 
         limit=region.get("max_streams",CAPACITIES[name])
         if type(limit)is not int or not 1<=limit<=(4 if name=="tv" else CAPACITIES[name]):raise ValueError("Invalid display stream limit")
         limit=min(limit,CAPACITIES[name])
-        capacity = limit if mode == "grid" else min(limit,2 if mode == "side-by-side" else 1)
+        capacity = limit if mode in ("grid", "spotlight") else min(limit,2 if mode == "side-by-side" else 1)
         regions.append((name, region, capacity))
     if not regions:raise ValueError("No connected displays available for this layout")
     if len(stream_ids) > sum(r[2] for r in regions):
@@ -64,6 +123,9 @@ def plan_layout(displays: dict, display: str, mode: str, stream_ids: list[str]) 
     remaining = list(stream_ids)
     for name, region, capacity in regions:
         selected, remaining = remaining[:capacity], remaining[capacity:]
+        if mode == "spotlight":
+            result.extend(_plan_spotlight(region, selected, name))
+            continue
         if name == "gpc":
             n = len(selected)
             columns, rows = optimal_grid_shape(region["width"], region["height"], n)

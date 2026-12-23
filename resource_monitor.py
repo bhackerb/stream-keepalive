@@ -30,6 +30,81 @@ def _win32_memory():
     return int(status.ullTotalPhys), int(status.ullAvailPhys), max(0, int(status.ullTotalPageFile - status.ullAvailPageFile))
 
 
+class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+    _fields_ = [
+        ("cb", ctypes.c_uint32),
+        ("PageFaultCount", ctypes.c_uint32),
+        ("PeakWorkingSetSize", ctypes.c_size_t),
+        ("WorkingSetSize", ctypes.c_size_t),
+        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+        ("PagefileUsage", ctypes.c_size_t),
+        ("PeakPagefileUsage", ctypes.c_size_t),
+    ]
+
+
+class _PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", ctypes.c_uint32),
+        ("cntUsage", ctypes.c_uint32),
+        ("th32ProcessID", ctypes.c_uint32),
+        ("th32DefaultHeapID", ctypes.c_size_t),
+        ("th32ModuleID", ctypes.c_uint32),
+        ("cntThreads", ctypes.c_uint32),
+        ("th32ParentProcessID", ctypes.c_uint32),
+        ("pcPriClassBase", ctypes.c_long),
+        ("dwFlags", ctypes.c_uint32),
+        ("szExeFile", ctypes.c_wchar * 260),
+    ]
+
+
+def _win32_browser_usage():
+    """Measure Firefox and Chrome working-set RAM and process counts via Win32 ctypes."""
+    browsers = {name: {'rss_bytes': 0, 'swap_bytes': 0, 'cpu_percent': 0,
+                       'processes': 0, 'largest_processes': []} for name in ('firefox', 'chromium')}
+    kernel32 = ctypes.windll.kernel32
+    psapi = getattr(ctypes.windll, "psapi", None) or kernel32
+    kernel32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    snap = kernel32.CreateToolhelp32Snapshot(0x00000002, 0)  # TH32CS_SNAPPROCESS
+    if not snap or snap == ctypes.c_void_p(-1).value:
+        return browsers
+    try:
+        entry = _PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+        more = kernel32.Process32FirstW(ctypes.c_void_p(snap), ctypes.byref(entry))
+        while more:
+            exe = entry.szExeFile.lower()
+            name = 'firefox' if exe == 'firefox.exe' else 'chromium' if exe in ('chrome.exe', 'chromium.exe') else None
+            if name is not None:
+                pid = int(entry.th32ProcessID)
+                rss = swap = 0
+                hproc = kernel32.OpenProcess(0x1000 | 0x0010, False, pid)  # QUERY_LIMITED_INFO | VM_READ
+                if hproc:
+                    try:
+                        pmc = _PROCESS_MEMORY_COUNTERS()
+                        pmc.cb = ctypes.sizeof(_PROCESS_MEMORY_COUNTERS)
+                        get_mem = getattr(psapi, "GetProcessMemoryInfo", None) or getattr(kernel32, "K32GetProcessMemoryInfo", None)
+                        if get_mem and get_mem(ctypes.c_void_p(hproc), ctypes.byref(pmc), pmc.cb):
+                            rss = int(pmc.WorkingSetSize)
+                            swap = int(pmc.PagefileUsage)
+                    finally:
+                        kernel32.CloseHandle(ctypes.c_void_p(hproc))
+                group = browsers[name]
+                group['rss_bytes'] += rss
+                group['swap_bytes'] += swap
+                group['processes'] += 1
+                group['largest_processes'].append({'pid': pid, 'rss_bytes': rss, 'swap_bytes': swap, 'cpu_percent': 0})
+            more = kernel32.Process32NextW(ctypes.c_void_p(snap), ctypes.byref(entry))
+    finally:
+        kernel32.CloseHandle(ctypes.c_void_p(snap))
+    for group in browsers.values():
+        group['largest_processes'] = sorted(group['largest_processes'], key=lambda r: r['rss_bytes'] + r['swap_bytes'], reverse=True)[:5]
+    return browsers
+
+
 def fields(path):
     result = {}
     for line in path.read_text().splitlines():
@@ -60,14 +135,18 @@ class ResourceMonitor:
                 self.snapshot = {'state': 'unavailable', 'message': 'Windows memory diagnostics unavailable'}
                 return self.snapshot
             reasons = ['Less than 10% RAM or 2 GiB available'] if available < max(2 * GIB, total * .10) else []
+            try:
+                browsers = _win32_browser_usage()
+            except Exception:
+                browsers = {name: {'rss_bytes': 0, 'swap_bytes': 0, 'cpu_percent': 0, 'processes': 0, 'largest_processes': []} for name in ('firefox', 'chromium')}
             self.snapshot = {
                 'state': 'pressure' if reasons else 'ok',
                 'sampled_at': time.time(),
                 'message': '; '.join(reasons) if reasons else 'Memory headroom available',
                 'memory': {'total_bytes': total, 'available_bytes': available, 'swap_used_bytes': swap_used},
                 'memory_pressure_avg10': {},
-                'browsers': {name: {'rss_bytes': 0, 'swap_bytes': 0, 'cpu_percent': 0, 'processes': 0, 'largest_processes': []} for name in ('firefox', 'chromium')},
-                'note': 'Windows GlobalMemoryStatusEx physical memory snapshot.',
+                'browsers': browsers,
+                'note': 'Windows GlobalMemoryStatusEx and browser working-set memory snapshot.',
             }
             return self.snapshot
         try:

@@ -202,7 +202,17 @@ class RegularBrowserKeeper:
                     try:self.manual_layout=validate_manual_layout(self.manual_layout,self.config.get('layout',{}).get('displays',{}))
                     except ValueError:self.manual_layout=None;self.session=None;self.errors=['Saved display layout no longer matches configuration; streams preserved. Reapply a new layout.']
             except (ValueError,TypeError,KeyError):log.warning('Invalid regular browser state; ignoring')
+    def _sync_wake_lock(self, force_off=False):
+        if sys.platform != 'win32':
+            return
+        try:
+            from win32_windows import set_wake_lock
+            set_wake_lock(False if force_off else bool(self.active_streams))
+        except Exception:
+            pass
+
     def _save(self):
+        self._sync_wake_lock()
         self._placement_startup={sid:r for sid,r in self._placement_startup.items()if self.active_streams.get(sid)is r[0]}
         self._recovery={sid:r for sid,r in self._recovery.items()if sid in self.active_streams or time.time()-r.get('last_action',r.get('created_at',time.time()))<86400}
         for sid,stream in self.active_streams.items():stream.health_monitor.stats['recovery_count']=self._recovery.get(sid,{}).get('attempts',0)
@@ -401,6 +411,7 @@ class RegularBrowserKeeper:
         reliability_task=getattr(self,'_reliability_task',None)
         if reliability_task:reliability_task.cancel();await asyncio.gather(reliability_task,return_exceptions=True)
         self._save()
+        self._sync_wake_lock(force_off=True)
         self.catalog.reliability.save(force=True)
         for ws in list(self.connections.values()):await ws.close()
         if self._client:await self._client.close()

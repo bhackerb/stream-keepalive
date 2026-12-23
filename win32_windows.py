@@ -28,8 +28,27 @@ SWP_NOACTIVATE = 0x0010
 SWP_FRAMECHANGED = 0x0020
 MONITORINFOF_PRIMARY = 1
 DWMWA_EXTENDED_FRAME_BOUNDS = 9
+ES_CONTINUOUS = 0x80000000
+ES_SYSTEM_REQUIRED = 0x00000001
+ES_DISPLAY_REQUIRED = 0x00000002
 
 _DPI_INITIALIZED = False
+_WAKE_LOCK_ACTIVE = False
+
+
+def set_wake_lock(active: bool) -> bool:
+    """Prevent Windows display sleep/lock while streams are actively watching."""
+    global _WAKE_LOCK_ACTIVE
+    active = bool(active)
+    if sys.platform != "win32" or active == _WAKE_LOCK_ACTIVE:
+        return False
+    flags = ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED if active else ES_CONTINUOUS
+    try:
+        ctypes.windll.kernel32.SetThreadExecutionState(wintypes.DWORD(flags))
+        _WAKE_LOCK_ACTIVE = active
+        return True
+    except Exception:
+        return False
 
 
 def _ensure_dpi_aware():
