@@ -1,0 +1,13 @@
+[Unit]
+Description=StreamKeeper off-hours isolated stream sandbox benchmark and FMHY candidate prover
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=ben
+WorkingDirectory=/home/ben/testies/stream-keepalive
+ExecStart=/usr/bin/python3 stream_sandbox.py --mode both --sync-peers --budget-minutes 25
+TimeoutStartSec=1800
+NoNewPrivileges=true
+PrivateTmp=true
