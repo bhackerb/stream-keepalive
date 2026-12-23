@@ -168,6 +168,33 @@ class Win32ProbeAndPlacementTests(unittest.IsolatedAsyncioTestCase):
             by_y.setdefault(p["y"], []).append(p)
         self.assertEqual([len(by_y[y]) for y in sorted(by_y)], [3, 3, 2, 2])
 
+    def test_dynamic_gpc_display_preserves_session_and_manual_layout_on_reload(self):
+        import json, tempfile
+        from pathlib import Path
+        from regular_browser import RegularBrowserKeeper
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = Path(tmp) / "regular-session.json"
+            state_file.write_text(json.dumps({
+                "session": {"id": "sess1", "group_id": "a" * 32, "group_epoch": 34, "spec": {"sports": ["hockey"], "browser": "firefox", "display": "gpc"}, "until_ms": 0},
+                "manual_layout": {
+                    "presets": {"gpc": 5},
+                    "assignments": [{"game_id": f"g{i}", "display": "gpc", "slot": i} for i in range(5)],
+                },
+                "group_epochs": {"a" * 32: 34},
+                "streams": {},
+            }))
+            cfg = {
+                "session": {"state_file": str(state_file), "max_open_streams": 12},
+                "layout": {"backend": "win32", "displays": {"gpc": {"output": "primary", "auto_capacity": True, "min_tile_width": 640, "max_streams": 12}}},
+            }
+            keeper = RegularBrowserKeeper(cfg)
+            self.assertIsNotNone(keeper.session)
+            self.assertEqual(keeper.session["group_id"], "a" * 32)
+            self.assertEqual(keeper.session["group_epoch"], 34)
+            self.assertEqual(keeper.manual_layout["presets"], {"gpc": 5})
+            self.assertEqual(keeper.errors, [])
+
 
 if __name__ == "__main__":
     unittest.main()

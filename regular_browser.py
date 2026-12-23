@@ -199,9 +199,17 @@ class RegularBrowserKeeper:
                     record.pop('since',None);record.pop('last_health',None)
                 self._releasing.intersection_update(self.active_streams)
                 if self.manual_layout:
-                    try:self.manual_layout=validate_manual_layout(self.manual_layout,self.config.get('layout',{}).get('displays',{}))
+                    try:self.manual_layout=validate_manual_layout(self.manual_layout,self._load_validation_displays())
                     except ValueError:self.manual_layout=None;self.session=None;self.errors=['Saved display layout no longer matches configuration; streams preserved. Reapply a new layout.']
             except (ValueError,TypeError,KeyError):log.warning('Invalid regular browser state; ignoring')
+    def _load_validation_displays(self):
+        displays={}
+        for name,region in (self.config.get('layout',{}).get('displays',{})or {}).items():
+            if isinstance(region,dict)and any(k not in region for k in ('x','y','width','height'))and (region.get('output')or region.get('auto_capacity')):
+                displays[name]={'x':0,'y':0,'width':2560,'height':1440,**region}
+            else:
+                displays[name]=region
+        return displays
     def _sync_wake_lock(self, force_off=False):
         if sys.platform != 'win32':
             return
