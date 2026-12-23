@@ -2,7 +2,8 @@
 Description=Run StreamKeeper off-hours isolated sandbox twice daily (pre-game windows)
 
 [Timer]
-OnCalendar=*-*-* 12:00,16:30:00 America/Denver
+OnCalendar=*-*-* 12:00:00 America/Denver
+OnCalendar=*-*-* 16:30:00 America/Denver
 Persistent=false
 RandomizedDelaySec=300
 Unit=streamkeeper-sandbox.service
