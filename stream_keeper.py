@@ -25,16 +25,31 @@ from typing import Optional
 
 import yaml
 
+if sys.stdout is not None and hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+if sys.stderr is not None and hasattr(sys.stderr, "reconfigure"):
+    try:
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 try:
     import discord
     from discord.ext import commands
     HAS_DISCORD = True
 except ImportError:
     HAS_DISCORD = False
-    print("⚠️  discord.py not installed — running in CLI-only mode")
-    print("   Install with: pip install discord.py --break-system-packages")
+    if sys.stdout is not None:
+        print("discord.py not installed — running in API/CLI mode")
 
-from playwright.async_api import async_playwright, Browser, BrowserContext, Page
+try:
+    from playwright.async_api import async_playwright, Browser, BrowserContext, Page
+except ImportError:
+    async_playwright = None
+    Browser = BrowserContext = Page = object
 
 from ad_handler import AdHandler
 from api_server import StreamKeeperAPI
@@ -54,13 +69,16 @@ def setup_logging(config: dict):
 
     os.makedirs(os.path.dirname(log_file), exist_ok=True)
 
+    handlers = [
+        logging.handlers.RotatingFileHandler(log_file, maxBytes=10_000_000, backupCount=5, encoding="utf-8"),
+    ]
+    if sys.stdout is not None:
+        handlers.insert(0, logging.StreamHandler(sys.stdout))
+
     logging.basicConfig(
         level=level,
         format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
-        handlers=[
-            logging.StreamHandler(sys.stdout),
-            logging.handlers.RotatingFileHandler(log_file, maxBytes=10_000_000, backupCount=5),
-        ],
+        handlers=handlers,
     )
 
 logger = logging.getLogger("stream-keeper")
